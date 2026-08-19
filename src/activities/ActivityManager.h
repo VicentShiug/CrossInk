@@ -56,6 +56,7 @@ class ActivityManager {
   std::unique_ptr<Activity> pendingActivity;
   enum class PendingAction { None, Push, Pop, Replace };
   PendingAction pendingAction = PendingAction::None;
+  bool suspendCurrentForClockSync = false;
 
   // Task to render and display the activity
   TaskHandle_t renderTaskHandle = nullptr;
@@ -116,6 +117,8 @@ class ActivityManager {
 
   // This will move current activity to stack instead of deleting it
   void pushActivity(std::unique_ptr<Activity>&& activity);
+  bool startClockSyncShortcut();
+  void notifyClockSynchronized(uint32_t localDayIndex, uint32_t localSecondOfDay);
 
   // Remove the currentActivity, returning the last one on stack
   // Note: if popActivity() on last activity on the stack, we will goHome()
@@ -124,6 +127,7 @@ class ActivityManager {
   bool preventAutoSleep() const;
   bool isHomeActivity() const;
   bool isReaderActivity() const;
+  bool currentActivitySupportsPowerDoubleClick() const;
   bool readerPowerButtonOpensSettings() const;
   bool hasActivityNamed(const char* activityName) const;
 #ifdef SIMULATOR

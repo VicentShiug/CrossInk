@@ -53,6 +53,10 @@ enum class WifiSelectionState {
  * The onComplete callback receives true if connected successfully, false if cancelled.
  */
 class WifiSelectionActivity final : public Activity {
+ public:
+  enum class Mode : uint8_t { Interactive, KnownNetworksOnly };
+
+ private:
   ButtonNavigator buttonNavigator;
 
   WifiSelectionState state = WifiSelectionState::SCANNING;
@@ -85,8 +89,16 @@ class WifiSelectionActivity final : public Activity {
   // hint text needs the same inverted portrait treatment in that context.
   const bool useReaderButtonHints;
 
+  // Shortcut flows must never fall back to password entry or the network list.
+  const Mode mode;
+
+  // ClockSyncActivity owns its forced NTP request and disables the normal
+  // first-connection hook to avoid syncing twice.
+  const bool syncClockOnConnect;
+
   // Whether we are attempting to auto-connect or auto-scan saved networks.
   bool autoConnecting = false;
+  bool savedNetworkScanFinished = false;
   bool tearDownWifiOnExit = false;
 
   // True when the user stopped auto-connect and asked to see the scan result.
@@ -103,7 +115,13 @@ class WifiSelectionActivity final : public Activity {
   static constexpr unsigned long CONNECTION_TIMEOUT_MS = 15000;
   static constexpr unsigned long CONNECTION_STATUS_LOG_INTERVAL_MS = 2000;
   static constexpr unsigned long AUTO_CONNECTION_TIMEOUT_MS = 7000;
+  static constexpr unsigned long WIFI_SCAN_TIMEOUT_MS = 10000;
+  // Covers one scan plus all eight credential attempts in the worst case.
+  // Back remains available so the user can cancel sooner.
+  static constexpr unsigned long KNOWN_NETWORK_FLOW_TIMEOUT_MS = 70000;
   unsigned long connectionStartTime = 0;
+  unsigned long scanStartTime = 0;
+  unsigned long knownNetworkFlowStartTime = 0;
   unsigned long lastConnectionStatusLogTime = 0;
   int lastLoggedWifiStatus = -1;
 
@@ -141,6 +159,7 @@ class WifiSelectionActivity final : public Activity {
   void checkConnectionStatus();
   bool tryAutoConnectCredential(const WifiCredential& cred);
   bool tryNextSavedNetworkFromScan();
+  bool tryNextUnattemptedSavedCredential();
   void handleAutoConnectFailure();
   void showNetworkListFromAutoConnect();
   bool hasAttemptedAutoSsid(const std::string& ssid) const;
@@ -150,9 +169,11 @@ class WifiSelectionActivity final : public Activity {
 
  public:
   explicit WifiSelectionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, bool autoConnect = true,
-                                 bool useReaderButtonHints = false);
+                                 bool useReaderButtonHints = false, Mode mode = Mode::Interactive,
+                                 bool syncClockOnConnect = true);
   void onEnter() override;
   void onExit() override;
   void loop() override;
   void render(RenderLock&&) override;
+  bool preventAutoSleep() override { return mode == Mode::KnownNetworksOnly; }
 };

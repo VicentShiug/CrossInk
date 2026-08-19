@@ -11,6 +11,7 @@
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <I18n.h>
+#include <Memory.h>
 
 #include <algorithm>
 
@@ -21,6 +22,7 @@
 #include "MappedInputManager.h"
 #include "ReaderUtils.h"
 #include "RecentBooksStore.h"
+#include "SdCardFontSystem.h"
 #include "XtcReaderChapterSelectionActivity.h"
 #include "XtcReaderMenuActivity.h"
 #include "activities/boot_sleep/SleepCoverAssets.h"
@@ -121,6 +123,8 @@ void XtcReaderActivity::onEnter() {
   stats = BookReadingStats::load(xtc->getCachePath());
   globalStats = GlobalReadingStats::load();
   sessionReadingSeconds = 0;
+  sessionDailyReadingAnchorDay = 0;
+  sessionDailyReadingSeconds.fill(0);
   hasSessionStartLocalDateTime = getCurrentLocalReadingStatsDateTime(sessionStartLocalDateTime);
 
   // Save current XTC as last opened book and add to recent books
@@ -416,14 +420,98 @@ void XtcReaderActivity::loop() {
 void XtcReaderActivity::pauseReadingStatsTimer(const char* source) {
   recordCurrentPageReadingTime(source);
   pageShownAtMs = 0UL;
+  hasPageShownLocalDateTime = false;
+}
+
+void XtcReaderActivity::startReadingStatsTimer() {
+  pageShownAtMs = millis();
+  hasPageShownLocalDateTime =
+      SETTINGS.clockDateHasBeenSynced && getCurrentPreciseLocalReadingStatsDateTime(pageShownLocalDateTime);
 }
 
 void XtcReaderActivity::resumeReadingStatsTimer(const char*) {
   if (xtc && currentPage < xtc->getPageCount()) {
-    pageShownAtMs = millis();
+    startReadingStatsTimer();
   } else {
     pageShownAtMs = 0UL;
+    hasPageShownLocalDateTime = false;
   }
+}
+
+void XtcReaderActivity::suspendForClockSyncShortcut() {
+  pauseReadingStatsTimer("clock_sync_shortcut");
+  clockSyncPreviousDateWasTrusted = SETTINGS.clockDateHasBeenSynced;
+  hasClockSyncPreviousLocalDateTime =
+      clockSyncPreviousDateWasTrusted &&
+      (getCurrentPreciseLocalReadingStatsDateTime(clockSyncPreviousLocalDateTime) ||
+       getCurrentLocalReadingStatsDateTime(clockSyncPreviousLocalDateTime));
+  clockSyncSuspendedAtMs = millis();
+}
+
+void XtcReaderActivity::onClockSynchronized(const uint32_t localDayIndex, const uint32_t localSecondOfDay) {
+  ReadingStatsDateTime syncedDateTime;
+  if (localSecondOfDay >= 24u * 3600u ||
+      !readingStatsDateFromDayIndex(localDayIndex, syncedDateTime.date)) {
+    LOG_ERR("XTR", "Invalid synchronized clock value for Reading Stats");
+    return;
+  }
+  syncedDateTime.hour = static_cast<uint8_t>(localSecondOfDay / 3600u);
+  syncedDateTime.minute = static_cast<uint8_t>((localSecondOfDay % 3600u) / 60u);
+  syncedDateTime.second = static_cast<uint8_t>(localSecondOfDay % 60u);
+
+  if (hasClockSyncPreviousLocalDateTime) {
+    constexpr int64_t secondsPerDay = 24 * 3600;
+    ReadingStatsDateTime projectedPreviousDateTime = clockSyncPreviousLocalDateTime;
+    addSecondsToReadingStatsDateTime(projectedPreviousDateTime, (millis() - clockSyncSuspendedAtMs) / 1000u);
+    const int64_t previousAbsoluteSeconds =
+        static_cast<int64_t>(readingStatsDayIndex(projectedPreviousDateTime.date)) * secondsPerDay +
+        static_cast<int64_t>(projectedPreviousDateTime.hour) * 3600 +
+        static_cast<int64_t>(projectedPreviousDateTime.minute) * 60 + projectedPreviousDateTime.second;
+    const int64_t syncedAbsoluteSeconds = static_cast<int64_t>(localDayIndex) * secondsPerDay + localSecondOfDay;
+    const int64_t clockCorrectionSeconds = syncedAbsoluteSeconds - previousAbsoluteSeconds;
+    if (hasSessionStartLocalDateTime &&
+        !shiftReadingStatsDateTime(sessionStartLocalDateTime, clockCorrectionSeconds)) {
+      LOG_ERR("XTR", "Could not shift the active Reading Stats session after clock sync");
+      hasSessionStartLocalDateTime = false;
+    }
+
+    // Existing per-day buckets were recorded against a previously trusted
+    // clock. Preserve those dates; a sub-day correction crossing midnight is
+    // not enough information to redistribute already aggregated intervals.
+    rebaseDailyReadingSession(sessionDailyReadingAnchorDay, sessionDailyReadingSeconds, localDayIndex);
+  } else if (!clockSyncPreviousDateWasTrusted) {
+    ReadingStatsDateTime sessionEnd = syncedDateTime;
+    if (!subtractSecondsFromReadingStatsDateTime(sessionEnd, (millis() - clockSyncSuspendedAtMs) / 1000u)) {
+      LOG_ERR("XTR", "Could not align the Reading Stats suspension time after first clock sync");
+      return;
+    }
+    ReadingStatsDateTime sessionStart = sessionEnd;
+    if (!subtractSecondsFromReadingStatsDateTime(sessionStart, sessionReadingSeconds)) {
+      LOG_ERR("XTR", "Could not align the active Reading Stats session after clock sync");
+      return;
+    }
+    sessionStartLocalDateTime = sessionStart;
+    hasSessionStartLocalDateTime = true;
+    sessionDailyReadingAnchorDay = 0;
+    sessionDailyReadingSeconds.fill(0);
+    recordReadingSpanIntoDailySession(sessionDailyReadingAnchorDay, sessionDailyReadingSeconds, sessionStart,
+                                      sessionReadingSeconds);
+  } else {
+    // A transient RTC read failure must not make a previously trusted session
+    // look like a first-time sync and compress all of its paused intervals.
+    LOG_ERR("XTR", "Could not read the trusted pre-sync clock; preserving the active Reading Stats session");
+    rebaseDailyReadingSession(sessionDailyReadingAnchorDay, sessionDailyReadingSeconds, localDayIndex);
+  }
+  hasClockSyncPreviousLocalDateTime = false;
+  clockSyncPreviousDateWasTrusted = false;
+  globalStats.rebaseDailyReadingToDate(syncedDateTime.date);
+}
+
+void XtcReaderActivity::resumeAfterClockSyncShortcut(const bool clockWasSynced) {
+  sdFontSystem.ensureLoaded(renderer);
+  halTiltSensor.clearPendingEvents();
+  (void)clockWasSynced;
+  resumeReadingStatsTimer("clock_sync_shortcut_return");
 }
 
 bool XtcReaderActivity::currentPageReadingSecondsForStats(uint32_t& seconds, const char* source) const {
@@ -471,8 +559,13 @@ void XtcReaderActivity::recordCurrentPageReadingTime(const char* source) {
   uint32_t seconds = 0;
   if (currentPageReadingSecondsForStats(seconds, source)) {
     sessionReadingSeconds = sessionReadingSeconds > UINT32_MAX - seconds ? UINT32_MAX : sessionReadingSeconds + seconds;
+    if (hasPageShownLocalDateTime) {
+      recordReadingSpanIntoDailySession(sessionDailyReadingAnchorDay, sessionDailyReadingSeconds,
+                                        pageShownLocalDateTime, seconds);
+    }
   }
   pageShownAtMs = 0UL;
+  hasPageShownLocalDateTime = false;
 }
 
 void XtcReaderActivity::recordForwardPageTurn(const uint32_t seconds, const bool recordPace) {
@@ -524,8 +617,9 @@ void XtcReaderActivity::commitReadingStats() {
     globalStats.totalReadingSeconds += elapsedSecs;
     if (hasSessionStartLocalDateTime) {
       stats.recordReadingSpan(sessionStartLocalDateTime, elapsedSecs);
-      globalStats.recordReadingSpan(sessionStartLocalDateTime, elapsedSecs);
+      globalStats.recordReadingSpan(sessionStartLocalDateTime, elapsedSecs, false);
     }
+    globalStats.mergeDailyReadingSession(sessionDailyReadingAnchorDay, sessionDailyReadingSeconds);
     if (elapsedSecs >= 120 && !stats.startDateManual && !stats.startDate.isValid() && hasSessionStartLocalDateTime) {
       stats.startDate = sessionStartLocalDateTime.date;
     }
@@ -537,6 +631,8 @@ void XtcReaderActivity::commitReadingStats() {
 void XtcReaderActivity::resetCurrentBookStatsAfterDelete() {
   stats = BookReadingStats{};
   sessionReadingSeconds = 0;
+  sessionDailyReadingAnchorDay = 0;
+  sessionDailyReadingSeconds.fill(0);
   hasSessionStartLocalDateTime = getCurrentLocalReadingStatsDateTime(sessionStartLocalDateTime);
 }
 
@@ -613,9 +709,17 @@ void XtcReaderActivity::openReadingStats() {
   const GlobalReadingStats displayAllDevicesStats =
       hasSyncedStats ? GlobalReadingStats::loadAggregated(globalStats) : GlobalReadingStats{};
   if (hasSyncedStats) {
-    startActivityForResult(std::make_unique<BookStatsActivity>(
-                               renderer, mappedInput, xtc->getTitle(), xtc->getCachePath(), displayStats,
-                               getCurrentBookProgressPercent(), false, 0, globalStats, displayAllDevicesStats),
+    auto statsActivity = makeUniqueNoThrow<BookStatsActivity>(
+        renderer, mappedInput, xtc->getTitle(), xtc->getCachePath(), displayStats, getCurrentBookProgressPercent(),
+        false, 0, globalStats, displayAllDevicesStats);
+    if (!statsActivity) {
+      LOG_ERR("XTR", "OOM: Reading Stats activity");
+      resumeReadingStatsTimer("book_stats_oom");
+      requestUpdate();
+      return;
+    }
+    statsActivity->setActiveDailyReading(sessionDailyReadingAnchorDay, sessionDailyReadingSeconds);
+    startActivityForResult(std::move(statsActivity),
                            [this](const ActivityResult&) {
                              if (xtc) {
                                stats = BookReadingStats::load(xtc->getCachePath());
@@ -625,9 +729,18 @@ void XtcReaderActivity::openReadingStats() {
                              requestUpdate();
                            });
   } else {
+    auto statsActivity =
+        makeUniqueNoThrow<BookStatsActivity>(renderer, mappedInput, xtc->getTitle(), xtc->getCachePath(), displayStats,
+                                             getCurrentBookProgressPercent(), false, 0, globalStats);
+    if (!statsActivity) {
+      LOG_ERR("XTR", "OOM: Reading Stats activity");
+      resumeReadingStatsTimer("book_stats_oom");
+      requestUpdate();
+      return;
+    }
+    statsActivity->setActiveDailyReading(sessionDailyReadingAnchorDay, sessionDailyReadingSeconds);
     startActivityForResult(
-        std::make_unique<BookStatsActivity>(renderer, mappedInput, xtc->getTitle(), xtc->getCachePath(), displayStats,
-                                            getCurrentBookProgressPercent(), false, 0, globalStats),
+        std::move(statsActivity),
         [this](const ActivityResult&) {
           if (xtc) {
             stats = BookReadingStats::load(xtc->getCachePath());
@@ -767,7 +880,7 @@ void XtcReaderActivity::render(RenderLock&&) {
   }
 
   renderPage();
-  pageShownAtMs = millis();
+  startReadingStatsTimer();
   if (!queueProgressSave()) {
     LOG_ERR("XTR", "Failed to save debounced reader progress");
   }

@@ -12,6 +12,7 @@ The Controls menu lets you customize front buttons, side buttons, and reader sho
 ### Power Button
 
 - Short-press action
+- Double-click action (Off by default)
 - Long-press action
 
 ### Front Buttons
@@ -48,6 +49,7 @@ When set to `Orientation Change`, hold a side button for about 2 seconds:
 Defaults:
 
 - Short-press Power Button Action: Ignore
+- Double-click Power Button Action: Off
 - Long-press Power Button Action: Sleep
 - Long-press Back Button Action: Browse Files
 - Long Press Menu Button Action: Ignore
@@ -77,6 +79,13 @@ Available actions include:
 - Browse Files
 - Create Clipping
 - Look Up Word
+
+The Power double-click action can be set to **Sync Clock**. From Home or an
+open reader, CrossInk waits up to 500 ms for the second click; a single click
+then continues to perform its configured action. Clock sync connects only to a
+previously saved Wi-Fi network, returns directly on success, and shows an error
+screen on failure. It does not open the network/password chooser. Devices with
+a frontlight also offer **Frontlight** as a double-click action.
 
 ## Footnote Shortcut
 

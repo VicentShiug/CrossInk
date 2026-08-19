@@ -38,6 +38,7 @@ class NearbyStatsSyncActivity final : public Activity {
     std::array<uint8_t, GlobalReadingStats::CURRENT_FILE_SIZE> stats = {};
     std::array<char, 21> deviceName = {};
     uint8_t statsSize = 0;
+    uint8_t statsVersionCapability = 0;
   };
   static constexpr size_t MAX_SYNC_EVENTS = 8;
 
@@ -45,6 +46,7 @@ class NearbyStatsSyncActivity final : public Activity {
   ScreenTransitionRefresh screenTransitionRefresh_;
   SemaphoreHandle_t eventMutex_ = nullptr;
   std::array<SyncEvent, MAX_SYNC_EVENTS> events_ = {};
+  SyncEvent processingEvent_ = {};
   uint8_t eventHead_ = 0;
   uint8_t eventCount_ = 0;
   bool eventOverflow_ = false;
@@ -60,6 +62,7 @@ class NearbyStatsSyncActivity final : public Activity {
   std::array<uint8_t, 6> peerDeviceMac_ = {};
   std::array<uint8_t, GlobalReadingStats::CURRENT_FILE_SIZE> localStats_ = {};
   uint8_t localStatsSize_ = 0;
+  uint8_t peerStatsVersionCapability_ = 3;
 
   uint32_t syncStartedMs_ = 0;
   uint32_t lastHelloMs_ = 0;

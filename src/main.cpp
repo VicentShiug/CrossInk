@@ -116,14 +116,22 @@ SdCardFontSystem sdFontSystem;
 DictionaryRegistry dictionaryRegistry;
 FontCacheManager fontCacheManager(renderer.getFontMap(), renderer.getSdCardFonts());
 static unsigned long allowSleepAt = 0;
-static unsigned long lastX4ProPowerClickAt = 0;
 // A held power button can span deep-sleep wake and the first main-loop frame.
 // Do not treat that wake gesture as an in-session shortcut until it has been released.
 static bool powerButtonReleasedSinceWake = false;
 
 namespace {
-constexpr unsigned long X4PRO_POWER_DOUBLE_CLICK_MS = 500;
-constexpr unsigned long X4PRO_POWER_CLICK_MAX_HOLD_MS = 400;
+constexpr unsigned long POWER_DOUBLE_CLICK_MS = 500;
+
+struct PowerDoubleClickState {
+  bool pending = false;
+  bool secondPressCandidate = false;
+  unsigned long firstReleaseAt = 0;
+  unsigned long firstHeldMs = 0;
+  uint8_t action = CrossPointSettings::POWER_DOUBLE_CLICK_OFF;
+};
+
+PowerDoubleClickState powerDoubleClickState;
 }  // namespace
 
 static void logBootHeap(const char* stage) {
@@ -575,32 +583,108 @@ void putTiltSensorToSleepForDeepSleep() {
   LOG_ERR("MAIN", "Tilt sensor did not confirm sleep before deep sleep");
 }
 
-bool handleX4ProFrontlightDoubleClick() {
+void cancelPendingPowerDoubleClick() { powerDoubleClickState = {}; }
+
+void executePowerDoubleClickAction(const CrossPointSettings::POWER_DOUBLE_CLICK_ACTION action) {
+  switch (action) {
+    case CrossPointSettings::POWER_DOUBLE_CLICK_CLOCK_SYNC:
+      if (!activityManager.startClockSyncShortcut()) {
+        LOG_ERR("MAIN", "Unable to start clock sync shortcut");
+      }
+      return;
+    case CrossPointSettings::POWER_DOUBLE_CLICK_FRONTLIGHT:
+      if (!Frontlight.present()) {
+        LOG_ERR("LIGHT", "Frontlight double-click action requested without frontlight hardware");
+        return;
+      }
+      {
+        const bool lightOn = !Frontlight.isOn();
+        Frontlight.setOn(lightOn);
+        SETTINGS.frontlightOn = lightOn ? 1 : 0;
+        SETTINGS.saveToFile();
+        LOG_INF("LIGHT", "Frontlight toggled %s by power-button double-click", lightOn ? "on" : "off");
+      }
+      return;
+    case CrossPointSettings::POWER_DOUBLE_CLICK_OFF:
+    case CrossPointSettings::POWER_DOUBLE_CLICK_ACTION_COUNT:
+      return;
+  }
+}
+
+bool handleConfiguredPowerDoubleClick() {
 #ifdef SIMULATOR
   return false;
 #else
-  if (!BoardConfig::isX4Pro() || !gpio.wasReleased(HalGPIO::BTN_POWER)) {
+  const auto action = static_cast<CrossPointSettings::POWER_DOUBLE_CLICK_ACTION>(SETTINGS.powerDoubleClickAction);
+  const bool actionEnabled = action > CrossPointSettings::POWER_DOUBLE_CLICK_OFF &&
+                             action < CrossPointSettings::POWER_DOUBLE_CLICK_ACTION_COUNT &&
+                             (action != CrossPointSettings::POWER_DOUBLE_CLICK_CLOCK_SYNC || halClock.isAvailable()) &&
+                             (action != CrossPointSettings::POWER_DOUBLE_CLICK_FRONTLIGHT || Frontlight.present());
+  if (!actionEnabled || !activityManager.currentActivitySupportsPowerDoubleClick()) {
+    cancelPendingPowerDoubleClick();
     return false;
   }
 
   const unsigned long now = millis();
-  if (gpio.getPowerButtonHeldTime() > X4PRO_POWER_CLICK_MAX_HOLD_MS) {
-    lastX4ProPowerClickAt = 0;
+  if (powerDoubleClickState.pending && powerDoubleClickState.action != SETTINGS.powerDoubleClickAction) {
+    cancelPendingPowerDoubleClick();
+  }
+
+  if (powerDoubleClickState.pending && gpio.isPressed(HalGPIO::BTN_POWER)) {
+    if (!powerDoubleClickState.secondPressCandidate &&
+        now - powerDoubleClickState.firstReleaseAt <= POWER_DOUBLE_CLICK_MS) {
+      powerDoubleClickState.secondPressCandidate = true;
+    }
+    if (powerDoubleClickState.secondPressCandidate) {
+      if (gpio.getPowerButtonHeldTime() >= SETTINGS.getPowerButtonLongPressDuration()) {
+        cancelPendingPowerDoubleClick();
+        return false;
+      }
+      return true;
+    }
+  }
+
+  if (!gpio.wasReleased(HalGPIO::BTN_POWER)) {
+    if (powerDoubleClickState.pending &&
+        now - powerDoubleClickState.firstReleaseAt > POWER_DOUBLE_CLICK_MS) {
+      const unsigned long heldMs = powerDoubleClickState.firstHeldMs;
+      cancelPendingPowerDoubleClick();
+      mappedInputManager.injectPowerRelease(heldMs);
+    }
     return false;
   }
 
-  if (lastX4ProPowerClickAt == 0 || now - lastX4ProPowerClickAt > X4PRO_POWER_DOUBLE_CLICK_MS) {
-    lastX4ProPowerClickAt = now;
+  const unsigned long heldMs = gpio.getPowerButtonHeldTime();
+  if (heldMs >= SETTINGS.getPowerButtonLongPressDuration()) {
+    cancelPendingPowerDoubleClick();
     return false;
   }
 
-  lastX4ProPowerClickAt = 0;
-  const bool lightOn = !Frontlight.isOn();
-  Frontlight.setOn(lightOn);
-  SETTINGS.frontlightOn = lightOn ? 1 : 0;
-  SETTINGS.saveToFile();
-  LOG_INF("LIGHT", "Frontlight toggled %s by power-button double-click", lightOn ? "on" : "off");
-  return true;
+  if (!powerDoubleClickState.pending) {
+    powerDoubleClickState.pending = true;
+    powerDoubleClickState.firstReleaseAt = now;
+    powerDoubleClickState.firstHeldMs = heldMs;
+    powerDoubleClickState.action = SETTINGS.powerDoubleClickAction;
+    return true;
+  }
+
+  if (powerDoubleClickState.secondPressCandidate ||
+      now - powerDoubleClickState.firstReleaseAt <= POWER_DOUBLE_CLICK_MS) {
+    cancelPendingPowerDoubleClick();
+    executePowerDoubleClickAction(action);
+    return true;
+  }
+
+  // The second click arrived after the window. Dispatch the first click through
+  // the normal paths now, then retain this release as a new first click.
+  const unsigned long firstHeldMs = powerDoubleClickState.firstHeldMs;
+  powerDoubleClickState.pending = true;
+  powerDoubleClickState.secondPressCandidate = false;
+  powerDoubleClickState.firstReleaseAt = now;
+  powerDoubleClickState.firstHeldMs = heldMs;
+  powerDoubleClickState.action = SETTINGS.powerDoubleClickAction;
+  mappedInputManager.injectPowerRelease(firstHeldMs);
+  return false;
 #endif
 }
 }  // namespace
@@ -1098,6 +1182,7 @@ void loop() {
   static unsigned long lastMemPrint = 0;
 
   gpio.update();
+  mappedInputManager.beginInputFrame();
 #ifdef SIMULATOR
   simulatorHomeKeyInput.update();
 #endif
@@ -1135,6 +1220,7 @@ void loop() {
   static bool screenshotComboActive = false;
   if (!activityManager.readerPowerButtonOpensSettings() && gpio.isPressed(HalGPIO::BTN_POWER) &&
       gpio.isPressed(HalGPIO::BTN_DOWN)) {
+    cancelPendingPowerDoubleClick();
     screenshotComboActive = true;
     if (screenshotButtonsReleased) {
       screenshotButtonsReleased = false;
@@ -1152,6 +1238,8 @@ void loop() {
     if (gpio.wasReleased(HalGPIO::BTN_POWER)) {
       screenshotButtonsReleased = true;
       screenshotComboActive = false;
+      screenshotComboHandled = false;
+      mappedInputManager.clearPowerConfirmReleaseSuppression();
       return;
     }
     screenshotButtonsReleased = true;
@@ -1165,12 +1253,6 @@ void loop() {
     return;
   }
 #endif
-  // X4 Pro-only frontlight shortcut. Consume the second release so a configured
-  // short-power action does not also run for the click that toggled the light.
-  if (handleX4ProFrontlightDoubleClick()) {
-    return;
-  }
-
   const unsigned long sleepTimeoutMs = SETTINGS.getSleepTimeoutMs();
   if (sleepTimeoutMs > 0 && millis() - lastActivityTime >= sleepTimeoutMs) {
     LOG_DBG("SLP", "Auto-sleep triggered after %lu ms of inactivity", sleepTimeoutMs);
@@ -1186,12 +1268,21 @@ void loop() {
   // the release edge can otherwise run the configured short/long Power action
   // in the same loop that arms the post-wake guard.
   if (!powerButtonReleasedSinceWake) {
+    cancelPendingPowerDoubleClick();
     if (!gpio.isPressed(HalGPIO::BTN_POWER)) {
       powerButtonReleasedSinceWake = true;
     }
-  } else if (millis() >= allowSleepAt && handleGlobalPowerButtonAction(getPowerButtonAction())) {
-    lastActivityTime = millis();
-    return;
+  } else if (millis() >= allowSleepAt) {
+    if (handleConfiguredPowerDoubleClick()) {
+      lastActivityTime = millis();
+      return;
+    }
+    if (handleGlobalPowerButtonAction(getPowerButtonAction())) {
+      lastActivityTime = millis();
+      return;
+    }
+  } else {
+    cancelPendingPowerDoubleClick();
   }
 
   // Refresh the battery icon when USB is plugged or unplugged.

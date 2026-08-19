@@ -9,14 +9,22 @@ CrossInk can sync all-time reading stats between nearby readers running CrossInk
 
 ## What Gets Synced
 
-Nearby Stats Sync shares only each reader's all-time counters:
+Nearby Stats Sync shares only each reader's Reading Stats summary:
 
 - total reading sessions
 - total reading time
 - total pages turned
 - completed books
+- time-of-day and day-of-week totals
+- reading streak history
+- the rolling 31-day daily reading-time history used by the **Today** stat
 
 It does not sync per-book reading position, bookmarks, recent books, files, KOReader progress, settings, WiFi passwords, or OPDS servers.
+
+Version 4 readers advertise their stats-file capability in the existing
+protocol header. When paired with a version 3 reader, they send the compatible
+version 3 prefix; daily history is exchanged only when both readers support
+version 4.
 
 Each device owns one record, and the Reading Stats screen sums all the records it can read. The device does not merge another reader's totals into its local `global_stats.bin`.
 

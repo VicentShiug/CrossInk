@@ -71,6 +71,15 @@ uint8_t enumRawValueForDisplayIndex(const SettingInfo& setting, uint8_t displayI
   return setting.enumRawValues[displayIndex];
 }
 
+bool usesFrontlightOnlyPowerDoubleClickOptions(const SettingInfo& setting) {
+#if FREEINK_CAP_FRONTLIGHT
+  return setting.nameId == StrId::STR_POWER_DOUBLE_CLICK_ACTION && !halClock.isAvailable();
+#else
+  (void)setting;
+  return false;
+#endif
+}
+
 bool isWebSettingAvailable(const SettingInfo& setting) {
 #if !CROSSINK_APP_CAP_TOUCH
   if (setting.nameId == StrId::STR_TOUCH_READER_CONTROLS || setting.nameId == StrId::STR_DISABLE_TOUCHSCREEN) {
@@ -95,6 +104,8 @@ bool isWebSettingAvailable(const SettingInfo& setting) {
       case StrId::STR_DATE_SEPARATOR:
       case StrId::STR_CLOCK_SYNCED:
         return false;
+      case StrId::STR_POWER_DOUBLE_CLICK_ACTION:
+        return usesFrontlightOnlyPowerDoubleClickOptions(setting);
       default:
         break;
     }
@@ -1290,7 +1301,9 @@ void CrossPointWebServer::handleGetSettings() const {
       }
       case SettingType::ENUM: {
         doc["type"] = "enum";
-        if (s.nameId == StrId::STR_FONT_FAMILY && !fontFamilies.empty()) {
+        if (usesFrontlightOnlyPowerDoubleClickOptions(s) && s.valuePtr) {
+          doc["value"] = SETTINGS.*(s.valuePtr) == CrossPointSettings::POWER_DOUBLE_CLICK_FRONTLIGHT ? 1 : 0;
+        } else if (s.nameId == StrId::STR_FONT_FAMILY && !fontFamilies.empty()) {
           uint8_t selected = SETTINGS.fontFamily < CrossPointSettings::BUILTIN_FONT_COUNT ? SETTINGS.fontFamily : 0;
           if (selectedSdFamily) {
             const auto it = std::find_if(
@@ -1313,7 +1326,10 @@ void CrossPointWebServer::handleGetSettings() const {
           doc["value"] = static_cast<int>(s.valueGetter());
         }
         JsonArray options = doc["options"].to<JsonArray>();
-        if (s.nameId == StrId::STR_FONT_FAMILY && !fontFamilies.empty()) {
+        if (usesFrontlightOnlyPowerDoubleClickOptions(s)) {
+          options.add(I18N.get(StrId::STR_OFF));
+          options.add(I18N.get(StrId::STR_FRONTLIGHT));
+        } else if (s.nameId == StrId::STR_FONT_FAMILY && !fontFamilies.empty()) {
           options.add(I18N.get(StrId::STR_LEXEND_DECA));
           options.add(I18N.get(StrId::STR_BITTER));
           for (const auto& family : fontFamilies) {
@@ -1411,6 +1427,14 @@ void CrossPointWebServer::handlePostSettings() {
       }
       case SettingType::ENUM: {
         const int val = doc[s.key].as<int>();
+        if (usesFrontlightOnlyPowerDoubleClickOptions(s)) {
+          if (val >= 0 && val < 2 && s.valuePtr) {
+            SETTINGS.*(s.valuePtr) = val == 0 ? CrossPointSettings::POWER_DOUBLE_CLICK_OFF
+                                              : CrossPointSettings::POWER_DOUBLE_CLICK_FRONTLIGHT;
+            applied++;
+          }
+          break;
+        }
         const int maxVal = s.enumStringValues.empty() ? static_cast<int>(s.enumValues.size())
                                                       : static_cast<int>(s.enumStringValues.size());
         if (val >= 0 && val < maxVal) {

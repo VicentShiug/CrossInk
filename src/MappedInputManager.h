@@ -32,10 +32,19 @@ class MappedInputManager {
 #endif
 
   void update() const { gpio.update(); }
+  // main.cpp may defer a physical Power release while it waits for a second
+  // click. The synthetic release is exposed for exactly one input frame so all
+  // existing global and reader dispatch paths keep their normal behavior.
+  void beginInputFrame() { syntheticPowerRelease = false; }
+  void injectPowerRelease(unsigned long heldMs) {
+    syntheticPowerReleaseHeldMs = heldMs;
+    syntheticPowerRelease = true;
+  }
   void suppressNextBackRelease() { suppressBackRelease = true; }
   void suppressNextConfirmRelease() { suppressConfirmRelease = true; }
   void suppressNextPowerRelease() { suppressPowerRelease = true; }
   void suppressNextPowerConfirmRelease() { suppressPowerConfirmRelease = true; }
+  void clearPowerConfirmReleaseSuppression() { suppressPowerConfirmRelease = false; }
   bool wasPressed(Button button) const;
   bool wasReleased(Button button) const;
   bool isPressed(Button button) const;
@@ -168,6 +177,8 @@ class MappedInputManager {
   mutable bool suppressConfirmRelease = false;
   mutable bool suppressPowerRelease = false;
   mutable bool suppressPowerConfirmRelease = false;
+  bool syntheticPowerRelease = false;
+  unsigned long syntheticPowerReleaseHeldMs = 0;
 #if CROSSINK_APP_CAP_TOUCH
   mutable bool suppressTouchTap = false;
 #endif

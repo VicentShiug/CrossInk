@@ -271,7 +271,7 @@ device model and build.
 
 #### 3.6.3 Controls
 
-- **Power Button**: Configure short-press and long-press power button actions.
+- **Power Button**: Configure short-press, double-click, and long-press power button actions.
 
 - **Front Buttons**: Configure front-button remapping, orientation awareness,
   reader-only long-press behavior, Back action, and Menu action.
@@ -293,6 +293,12 @@ device model and build.
 
 - **Quick-return from footnotes**: Toggles on and off the quick return functionality from the footnotes. When the functionality it's active, a short press of the power button will act as the back button from the footnotes page.
 
+- **Double-click Action**: Off by default. It can synchronize the RTC from NTP
+  while Home or a reader is open. CrossInk connects only to saved Wi-Fi
+  credentials, returns directly on success, and shows an error without opening
+  network setup on failure. Frontlight devices can instead assign the
+  double-click to toggle the light.
+
 #### 3.6.4 System
 
 - **Time to Sleep**: Set the duration of inactivity before the device automatically goes to sleep. Values are in minutes, with a "Never" option at the end of the range.
@@ -303,8 +309,8 @@ device model and build.
 - **Files & Cache**: Configure hidden files, file extensions, file-browser view,
   finished-book behavior, and clear the reading cache.
 
-- **Reading Stats**: Configure stats tracking and idle-time filtering, and
-  access all-time stats backup/reset actions.
+- **Reading Stats**: Configure stats tracking and idle-time filtering, see the
+  current day's reading time, and access all-time stats backup/reset actions.
 
 - **Wi-Fi Networks**: Connect to Wi-Fi networks for file transfers and firmware updates.
 

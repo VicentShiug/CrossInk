@@ -549,6 +549,21 @@ inline const std::vector<SettingInfo>& getBaseSettingsList() {
                                 CrossPointSettings::FILE_BROWSER,
                                 CrossPointSettings::CREATE_CLIPPING,
                                 CrossPointSettings::LOOKUP_WORD}));
+#if FREEINK_CAP_FRONTLIGHT
+    add(SettingInfo::Enum(
+            StrId::STR_POWER_DOUBLE_CLICK_ACTION, &CrossPointSettings::powerDoubleClickAction,
+            {StrId::STR_OFF, StrId::STR_CLOCK_SYNC, StrId::STR_FRONTLIGHT}, "powerDoubleClickAction",
+            StrId::STR_CAT_CONTROLS)
+            .withEnumRawValues({CrossPointSettings::POWER_DOUBLE_CLICK_OFF,
+                                CrossPointSettings::POWER_DOUBLE_CLICK_CLOCK_SYNC,
+                                CrossPointSettings::POWER_DOUBLE_CLICK_FRONTLIGHT}));
+#else
+    add(SettingInfo::Enum(StrId::STR_POWER_DOUBLE_CLICK_ACTION, &CrossPointSettings::powerDoubleClickAction,
+                          {StrId::STR_OFF, StrId::STR_CLOCK_SYNC}, "powerDoubleClickAction",
+                          StrId::STR_CAT_CONTROLS)
+            .withEnumRawValues({CrossPointSettings::POWER_DOUBLE_CLICK_OFF,
+                                CrossPointSettings::POWER_DOUBLE_CLICK_CLOCK_SYNC}));
+#endif
     add(SettingInfo::Enum(StrId::STR_LONG_PRESS_ACTION, &CrossPointSettings::longPwrBtn,
                           {StrId::STR_IGNORE,
                            StrId::STR_SLEEP,
@@ -1068,8 +1083,25 @@ inline std::vector<SettingInfo> buildControlsSettingsParentList(const std::vecto
 
 inline std::vector<SettingInfo> buildControlsPowerSettingsList(const std::vector<SettingInfo>& allSettings) {
   std::vector<SettingInfo> settings;
-  settings.reserve(3);
+  settings.reserve(4);
   addSettingByName(settings, allSettings, StrId::STR_SHORT_PWR_BTN);
+  std::vector<StrId> doubleClickLabels{StrId::STR_OFF};
+  std::vector<uint8_t> doubleClickValues{CrossPointSettings::POWER_DOUBLE_CLICK_OFF};
+  if (halClock.isAvailable()) {
+    doubleClickLabels.push_back(StrId::STR_CLOCK_SYNC);
+    doubleClickValues.push_back(CrossPointSettings::POWER_DOUBLE_CLICK_CLOCK_SYNC);
+  }
+#if FREEINK_CAP_FRONTLIGHT
+  doubleClickLabels.push_back(StrId::STR_FRONTLIGHT);
+  doubleClickValues.push_back(CrossPointSettings::POWER_DOUBLE_CLICK_FRONTLIGHT);
+#endif
+  if (doubleClickLabels.size() > 1) {
+    settings.push_back(SettingInfo::Enum(StrId::STR_POWER_DOUBLE_CLICK_ACTION,
+                                         &CrossPointSettings::powerDoubleClickAction,
+                                         std::move(doubleClickLabels), "powerDoubleClickAction",
+                                         StrId::STR_CAT_CONTROLS)
+                           .withEnumRawValues(std::move(doubleClickValues)));
+  }
   addSettingByName(settings, allSettings, StrId::STR_LONG_PRESS_ACTION);
   if (SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::FOOTNOTES ||
       SETTINGS.longPwrBtn == CrossPointSettings::SHORT_PWRBTN::FOOTNOTES ||

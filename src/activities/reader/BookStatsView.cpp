@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdio>
 
+#include "CrossPointSettings.h"
 #include "MappedInputManager.h"
 #include "components/CompactHeader.h"
 #include "components/TouchHeaderBackButton.h"
@@ -22,6 +23,7 @@ constexpr int kStatsButtonHintTopGap = 10;
 constexpr int kStandaloneNoRtcMaxTopCardHeightDivisor = 2;
 constexpr int kStandaloneNoRtcMaxVerticalOffset = 32;
 constexpr int kPerBookRtcTopCardMaxExtra = 84;
+constexpr int kDailyStatsMinBodyHeight = 44;
 
 struct StatsLayout {
   int headerHeight;
@@ -94,6 +96,11 @@ int sectionCardHeight(const StatsLayout& layout, const int rowCount) {
          (rowCount - 1) * rowStride;
 }
 
+int dailyStatsCardHeight(const StatsLayout& layout) {
+  return layout.sectionTitleH +
+         std::max(kDailyStatsMinBodyHeight, layout.chartTopPadding + layout.chartBottomPadding + layout.barH);
+}
+
 bool shouldShowRtcBasedStats() { return halClock.isAvailable(); }
 
 int noRtcCardBaseHeight(const StatsLayout& layout) { return layout.globalCardH; }
@@ -103,9 +110,11 @@ int statsContentHeight(const StatsLayout& layout, const bool globalPage, const b
   if (!showRtcStats) {
     return layout.headerHeight + layout.topGap + topCardH;
   }
+  const int dailyReadingH = globalPage ? dailyStatsCardHeight(layout) + layout.cardGap : 0;
   const int timeOfDayH = sectionCardHeight(layout, static_cast<int>(TIME_BUCKET_LABELS.size()));
   const int dayOfWeekH = sectionCardHeight(layout, static_cast<int>(DAY_LABELS.size()));
-  return layout.headerHeight + layout.topGap + topCardH + layout.cardGap + timeOfDayH + layout.cardGap + dayOfWeekH;
+  return layout.headerHeight + layout.topGap + topCardH + layout.cardGap + dailyReadingH + timeOfDayH +
+         layout.cardGap + dayOfWeekH;
 }
 
 int noRtcCombinedContentHeight(const StatsLayout& layout, const bool showAllDevicesStats) {
@@ -423,6 +432,41 @@ void drawGlobalStatsCard(GfxRenderer& renderer, const int x, const int y, const 
                y + layout.topCardTitleH + rowH, rowH, buf, tr(STR_STATS_COMPLETED_LBL));
 }
 
+uint32_t dailyReadingSecondsWithActiveSession(const GlobalReadingStats& stats, const ReadingStatsDate& date,
+                                              const uint32_t activeAnchorDay,
+                                              const DailyReadingSessionSeconds* activeSeconds) {
+  const uint32_t savedSeconds = stats.readingSecondsForDate(date);
+  if (!activeSeconds) {
+    return savedSeconds;
+  }
+
+  const uint32_t sessionSeconds =
+      dailySessionSecondsForDay(activeAnchorDay, *activeSeconds, readingStatsDayIndex(date));
+  return UINT32_MAX - savedSeconds < sessionSeconds ? UINT32_MAX : savedSeconds + sessionSeconds;
+}
+
+void drawDailyReadingCard(GfxRenderer& renderer, const int x, const int y, const int w, const int h,
+                          const GlobalReadingStats& stats, const StatsLayout& layout,
+                          const uint32_t activeDailyReadingAnchorDay,
+                          const DailyReadingSessionSeconds* activeDailyReadingSeconds) {
+  drawSectionCard(renderer, x, y, w, h, tr(STR_STATS_DAILY_READING), layout);
+
+  char buf[40];
+  ReadingStatsDateTime today;
+  if (SETTINGS.clockDateHasBeenSynced && getCurrentLocalReadingStatsDateTime(today)) {
+    const uint32_t todaySeconds = dailyReadingSecondsWithActiveSession(
+        stats, today.date, activeDailyReadingAnchorDay, activeDailyReadingSeconds);
+    if (todaySeconds == 0) {
+      snprintf(buf, sizeof(buf), "%s", tr(STR_STATS_ZERO_MIN));
+    } else {
+      BookReadingStats::formatDuration(todaySeconds, buf, sizeof(buf));
+    }
+  } else {
+    snprintf(buf, sizeof(buf), "-");
+  }
+  drawStatCell(renderer, x, w, y + layout.sectionTitleH, h - layout.sectionTitleH, buf, tr(STR_STATS_TODAY));
+}
+
 void drawDateField(const GfxRenderer& renderer, const int x, const int y, const int w, const char* text,
                    const bool selected, const int touchTarget = -1) {
   const int h = renderer.getLineHeight(UI_12_FONT_ID) + 10;
@@ -523,7 +567,9 @@ void renderPerBookStatsPage(GfxRenderer& renderer, const MappedInputManager* map
 }
 
 void renderGlobalStatsPage(GfxRenderer& renderer, const MappedInputManager* mappedInput, const char* screenTitle,
-                           const GlobalReadingStats& stats, const bool showButtonHints, const bool showMoreButton) {
+                           const GlobalReadingStats& stats, const bool showButtonHints, const bool showMoreButton,
+                           const uint32_t activeDailyReadingAnchorDay,
+                           const DailyReadingSessionSeconds* activeDailyReadingSeconds) {
   renderer.clearScreen();
   const bool showRtcStats = shouldShowRtcBasedStats();
   const auto& metrics = UITheme::getInstance().getMetrics();
@@ -542,10 +588,12 @@ void renderGlobalStatsPage(GfxRenderer& renderer, const MappedInputManager* mapp
   int y = metrics.topPadding + std::min(metrics.headerHeight, layout.headerHeight) + layout.topGap;
 
   if (showRtcStats) {
+    const int dailyReadingH = dailyStatsCardHeight(layout);
     const int timeOfDayH = sectionCardHeight(layout, static_cast<int>(TIME_BUCKET_LABELS.size()));
     const int dayOfWeekH = sectionCardHeight(layout, static_cast<int>(DAY_LABELS.size()));
     const int compactContentHeight = std::min(metrics.headerHeight, layout.headerHeight) + layout.topGap +
-                                     layout.globalCardH + layout.cardGap + timeOfDayH + layout.cardGap + dayOfWeekH;
+                                     layout.globalCardH + layout.cardGap + dailyReadingH + layout.cardGap +
+                                     timeOfDayH + layout.cardGap + dayOfWeekH;
     const int extraHeight = std::max(0, availableHeight - compactContentHeight);
     const int perBookCompactContentHeight = std::min(metrics.headerHeight, layout.headerHeight) + layout.topGap +
                                             layout.topCardH + layout.cardGap + timeOfDayH + layout.cardGap + dayOfWeekH;
@@ -561,6 +609,10 @@ void renderGlobalStatsPage(GfxRenderer& renderer, const MappedInputManager* mapp
 
     drawGlobalStatsCard(renderer, cardX, y, cardW, globalCardH, tr(STR_STATS_ALL_TIME), stats, layout);
     y += globalCardH + layout.cardGap;
+
+    drawDailyReadingCard(renderer, cardX, y, cardW, dailyReadingH, stats, layout, activeDailyReadingAnchorDay,
+                         activeDailyReadingSeconds);
+    y += dailyReadingH + layout.cardGap;
 
     drawSectionCard(renderer, cardX, y, cardW, timeOfDayCardH, tr(STR_STATS_TIME_OF_DAY), layout);
     drawHorizontalBars(renderer, cardX, y, cardW, timeOfDayCardH, stats.timeOfDaySeconds, TIME_BUCKET_LABELS, layout);

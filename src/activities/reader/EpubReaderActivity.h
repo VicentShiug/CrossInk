@@ -139,6 +139,8 @@ class EpubReaderActivity final : public Activity {
   unsigned long lastPageTurnTime = 0UL;
   unsigned long pageTurnDuration = 0UL;
   unsigned long pageShownAtMs = 0UL;
+  ReadingStatsDateTime pageShownLocalDateTime;
+  bool hasPageShownLocalDateTime = false;
   unsigned long lastRenderCompleteMs = 0UL;
   int idlePrewarmSpine = -1;
   int idlePrewarmPage = -1;
@@ -159,6 +161,14 @@ class EpubReaderActivity final : public Activity {
   GlobalReadingStats globalStats;
   ReadingStatsDateTime sessionStartLocalDateTime;
   bool hasSessionStartLocalDateTime = false;
+  uint32_t sessionDailyReadingAnchorDay = 0;
+  // Exact per-day seconds stay in this heap-owned reader object until the
+  // session is committed; the persisted 15-second format is converted once.
+  DailyReadingSessionSeconds sessionDailyReadingSeconds{};
+  ReadingStatsDateTime clockSyncPreviousLocalDateTime;
+  bool hasClockSyncPreviousLocalDateTime = false;
+  bool clockSyncPreviousDateWasTrusted = false;
+  unsigned long clockSyncSuspendedAtMs = 0;
   // Signals that the next render should reposition within the newly loaded section
   // based on a cross-book percentage jump.
   bool pendingPercentJump = false;
@@ -335,6 +345,7 @@ class EpubReaderActivity final : public Activity {
   bool flushQueuedProgress();
   void cacheCurrentSectionPosition();
   void pauseReadingPaceTimer(const char* reason = "unknown");
+  void startReadingPaceTimer();
   void resumeReadingPaceTimer(const char* reason = "unknown");
   void armReadingPaceWarmup(const char* reason = "unknown");
   bool forwardPageReadElapsed(uint32_t& seconds, const char* source) const;
@@ -455,6 +466,9 @@ class EpubReaderActivity final : public Activity {
   bool isReaderActivity() const override { return true; }
   bool canSnapshotForSleepOverlay() const override { return true; }
   bool handlesReaderPowerSettingsOverride() const override { return true; }
+  void suspendForClockSyncShortcut() override;
+  void onClockSynchronized(uint32_t localDayIndex, uint32_t localSecondOfDay) override;
+  void resumeAfterClockSyncShortcut(bool clockWasSynced) override;
   bool openReaderSettingsMenu() override {
     if (!epub) {
       return false;

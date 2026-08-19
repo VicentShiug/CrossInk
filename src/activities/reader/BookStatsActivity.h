@@ -21,6 +21,8 @@ class BookStatsActivity final : public Activity {
   float progressPercent = -1.0f;
   bool hasEstimatedTimeLeft = false;
   uint32_t estimatedTimeLeftSeconds = 0;
+  uint32_t activeDailyReadingAnchorDay = 0;
+  const DailyReadingSessionSeconds* activeDailyReadingSeconds = nullptr;
   GfxRenderer::Orientation previousOrientation = GfxRenderer::Orientation::Portrait;
   Page page = Page::PerBook;
   int selectedEditField = 0;
@@ -51,6 +53,8 @@ class BookStatsActivity final : public Activity {
                     const std::string& bookCachePath, const BookReadingStats& stats, float progressPercent,
                     bool hasEstimatedTimeLeft, uint32_t estimatedTimeLeftSeconds, const GlobalReadingStats& globalStats,
                     const GlobalReadingStats& allDevicesStats, bool returnToHomeOnExit = false);
+
+  void setActiveDailyReading(uint32_t anchorDay, const DailyReadingSessionSeconds& dailySeconds);
 
   void onEnter() override;
   void onExit() override;

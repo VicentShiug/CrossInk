@@ -94,12 +94,18 @@ constexpr uint8_t ESPNOW_CHANNEL = 1;
 constexpr uint8_t PROTOCOL_VERSION = 1;
 constexpr uint8_t MIN_STATS_BYTES = static_cast<uint8_t>(GlobalReadingStats::MIN_SUPPORTED_FILE_SIZE);
 constexpr uint8_t MAX_STATS_BYTES = static_cast<uint8_t>(GlobalReadingStats::CURRENT_FILE_SIZE);
+constexpr uint8_t LEGACY_STATS_VERSION = 3;
+constexpr uint8_t LEGACY_STATS_BYTES = 159;
 constexpr uint8_t PACKET_HEADER_BYTES = 14;
 constexpr uint8_t MAX_DEVICE_NAME_BYTES = static_cast<uint8_t>(CrossPointSettings::MAX_DEVICE_NAME_LENGTH);
 constexpr uint32_t HELLO_INTERVAL_MS = 750;
 constexpr uint32_t STATS_RETRY_INTERVAL_MS = 750;
 constexpr uint32_t SYNC_TIMEOUT_MS = 12000;
 constexpr uint8_t BROADCAST_MAC[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+
+static_assert(GlobalReadingStats::CURRENT_FILE_SIZE <= UINT8_MAX, "Stats payload size must fit its wire field");
+static_assert(PACKET_HEADER_BYTES + GlobalReadingStats::CURRENT_FILE_SIZE <= ESP_NOW_MAX_DATA_LEN,
+              "Stats payload must fit in one ESP-NOW packet");
 
 NearbyStatsSyncActivity* activeActivity = nullptr;
 
@@ -128,6 +134,7 @@ bool isZeroMac(const std::array<uint8_t, 6>& mac) { return mac == std::array<uin
 
 bool isValidStatsPayload(const uint8_t* data, const uint8_t size) {
   return (size == MIN_STATS_BYTES && data[0] == 1) || (size == 17 && data[0] == 2) ||
+         (size == LEGACY_STATS_BYTES && data[0] == LEGACY_STATS_VERSION) ||
          (size == MAX_STATS_BYTES && data[0] == GlobalReadingStats::CURRENT_FILE_VERSION);
 }
 
@@ -137,6 +144,7 @@ bool ensureSyncedStatsDirectory() {
 
 bool readSmallFile(const char* path, std::array<uint8_t, MAX_STATS_BYTES>& out, uint8_t& outSize) {
   outSize = 0;
+  out.fill(0);
   FsFile file;
   if (!Storage.openFileForRead(LOG_TAG, path, file)) return false;
   const size_t fileSize = file.fileSize();
@@ -301,6 +309,7 @@ void NearbyStatsSyncActivity::startSync() {
   localStatsAcked_ = false;
   peerSourceMac_ = {};
   peerDeviceMac_ = {};
+  peerStatsVersionCapability_ = LEGACY_STATS_VERSION;
   peerId_.clear();
   peerName_.clear();
   syncStartedMs_ = millis();
@@ -318,38 +327,29 @@ void NearbyStatsSyncActivity::enqueueEspNowPacket(const uint8_t* sourceMac, cons
   if (data[0] != 'C' || data[1] != 'I' || data[2] != 'S' || data[3] != 'S') return;
   if (data[4] != PROTOCOL_VERSION) return;
 
-  SyncEvent event;
   const PacketType packetType = static_cast<PacketType>(data[5]);
-  event.type = packetType;
-  event.statsSize = data[6];
-  std::copy(sourceMac, sourceMac + event.sourceMac.size(), event.sourceMac.begin());
-  std::copy(data + 8, data + 14, event.deviceMac.begin());
-
+  const uint8_t statsSize = data[6];
   const int payloadLength = length - PACKET_HEADER_BYTES;
-  const int expectedLength = PACKET_HEADER_BYTES + (event.type == PacketType::STATS ? event.statsSize : 0);
+  const int expectedLength = PACKET_HEADER_BYTES + (packetType == PacketType::STATS ? statsSize : 0);
   if (packetType != PacketType::HELLO && packetType != PacketType::STATS && packetType != PacketType::ACK &&
       packetType != PacketType::NAME)
     return;
-  if (event.deviceMac == localDeviceMac_) return;
+  if (std::equal(data + 8, data + 14, localDeviceMac_.begin())) return;
+
+  bool invalidStats = false;
   if (packetType == PacketType::STATS) {
-    if (length != expectedLength || event.statsSize > event.stats.size() ||
-        !isValidStatsPayload(data + PACKET_HEADER_BYTES, event.statsSize)) {
-      event.type = PacketType::INVALID_STATS;
-      event.statsSize = 0;
-    } else {
-      std::copy(data + PACKET_HEADER_BYTES, data + PACKET_HEADER_BYTES + event.statsSize, event.stats.begin());
-    }
+    invalidStats = length != expectedLength || statsSize < MIN_STATS_BYTES ||
+                   statsSize > GlobalReadingStats::CURRENT_FILE_SIZE ||
+                   !isValidStatsPayload(data + PACKET_HEADER_BYTES, statsSize);
   } else if (packetType == PacketType::NAME) {
-    if (event.statsSize < CrossPointSettings::MIN_DEVICE_NAME_LENGTH || event.statsSize > MAX_DEVICE_NAME_BYTES ||
-        payloadLength != event.statsSize) {
+    if (statsSize < CrossPointSettings::MIN_DEVICE_NAME_LENGTH || statsSize > MAX_DEVICE_NAME_BYTES ||
+        payloadLength != statsSize) {
       return;
     }
-    memcpy(event.deviceName.data(), data + PACKET_HEADER_BYTES, event.statsSize);
-    event.deviceName[event.statsSize] = '\0';
   } else if (length != expectedLength) {
     return;
   } else if (packetType == PacketType::HELLO || packetType == PacketType::ACK) {
-    if (event.statsSize != 0) return;
+    if (statsSize != 0) return;
   }
 
   if (xSemaphoreTake(eventMutex_, 0) != pdTRUE) return;
@@ -359,7 +359,18 @@ void NearbyStatsSyncActivity::enqueueEspNowPacket(const uint8_t* sourceMac, cons
     eventCount_ = 0;
   } else {
     const uint8_t eventTail = static_cast<uint8_t>((eventHead_ + eventCount_) % MAX_SYNC_EVENTS);
-    events_[eventTail] = event;
+    SyncEvent& event = events_[eventTail];
+    event.type = invalidStats ? PacketType::INVALID_STATS : packetType;
+    event.statsSize = invalidStats ? 0 : statsSize;
+    event.statsVersionCapability = data[7];
+    std::copy(sourceMac, sourceMac + event.sourceMac.size(), event.sourceMac.begin());
+    std::copy(data + 8, data + 14, event.deviceMac.begin());
+    if (packetType == PacketType::STATS && !invalidStats) {
+      std::copy(data + PACKET_HEADER_BYTES, data + PACKET_HEADER_BYTES + statsSize, event.stats.begin());
+    } else if (packetType == PacketType::NAME) {
+      memcpy(event.deviceName.data(), data + PACKET_HEADER_BYTES, statsSize);
+      event.deviceName[statsSize] = '\0';
+    }
     eventCount_++;
   }
   xSemaphoreGive(eventMutex_);
@@ -367,7 +378,6 @@ void NearbyStatsSyncActivity::enqueueEspNowPacket(const uint8_t* sourceMac, cons
 
 void NearbyStatsSyncActivity::processEvents() {
   while (true) {
-    SyncEvent event;
     bool hasEvent = false;
     bool hasOverflow = false;
     if (eventMutex_) {
@@ -379,7 +389,7 @@ void NearbyStatsSyncActivity::processEvents() {
         hasOverflow = true;
       }
       if (eventCount_ > 0) {
-        event = events_[eventHead_];
+        processingEvent_ = events_[eventHead_];
         eventHead_ = static_cast<uint8_t>((eventHead_ + 1) % MAX_SYNC_EVENTS);
         eventCount_--;
         hasEvent = true;
@@ -392,7 +402,7 @@ void NearbyStatsSyncActivity::processEvents() {
       return;
     }
     if (!hasEvent) return;
-    handleEvent(event);
+    handleEvent(processingEvent_);
   }
 }
 
@@ -401,8 +411,14 @@ void NearbyStatsSyncActivity::handleEvent(const SyncEvent& event) {
 
   if (event.type == PacketType::NAME) {
     if (event.deviceMac == peerDeviceMac_ || isZeroMac(peerDeviceMac_)) {
+      if (event.deviceMac != peerDeviceMac_) {
+        peerStatsVersionCapability_ = LEGACY_STATS_VERSION;
+      }
       peerSourceMac_ = event.sourceMac;
       peerDeviceMac_ = event.deviceMac;
+      if (event.statsVersionCapability >= GlobalReadingStats::CURRENT_FILE_VERSION) {
+        peerStatsVersionCapability_ = event.statsVersionCapability;
+      }
       peerId_ = bytesToHex(peerDeviceMac_.data(), peerDeviceMac_.size());
       peerName_ = event.deviceName.data();
       requestUpdate();
@@ -420,15 +436,24 @@ void NearbyStatsSyncActivity::handleEvent(const SyncEvent& event) {
     syncStartedMs_ = millis();
     lastHelloMs_ = syncStartedMs_;
     lastStatsSendMs_ = 0;
+    peerStatsVersionCapability_ = LEGACY_STATS_VERSION;
   }
 
   peerSeen_ = true;
   if (event.deviceMac != peerDeviceMac_) {
     peerName_.clear();
+    peerStatsVersionCapability_ = LEGACY_STATS_VERSION;
   }
   peerSourceMac_ = event.sourceMac;
   peerDeviceMac_ = event.deviceMac;
   peerId_ = bytesToHex(peerDeviceMac_.data(), peerDeviceMac_.size());
+  if (event.statsVersionCapability >= GlobalReadingStats::CURRENT_FILE_VERSION) {
+    peerStatsVersionCapability_ = event.statsVersionCapability;
+  }
+  if (event.type == PacketType::STATS && event.statsSize > 0 &&
+      event.stats[0] >= GlobalReadingStats::CURRENT_FILE_VERSION) {
+    peerStatsVersionCapability_ = event.stats[0];
+  }
   addPeer(peerSourceMac_.data());
 
   if (!localStatsReady_ && !prepareLocalStats()) return;
@@ -485,15 +510,23 @@ bool NearbyStatsSyncActivity::sendPacket(const PacketType type, const uint8_t* p
   packet[3] = 'S';
   packet[4] = PROTOCOL_VERSION;
   packet[5] = static_cast<uint8_t>(type);
-  packet[7] = 0;
+  // Byte 7 was reserved in v1. Firmware 1.5.0 ignores it, so it safely
+  // advertises the newest stats file version this device can receive.
+  packet[7] = GlobalReadingStats::CURRENT_FILE_VERSION;
   std::copy(localDeviceMac_.begin(), localDeviceMac_.end(), packet.begin() + 8);
 
   size_t length = PACKET_HEADER_BYTES;
   if (type == PacketType::STATS) {
-    packet[6] = localStatsSize_;
     if (!localStatsReady_ || !isValidStatsPayload(localStats_.data(), localStatsSize_)) return false;
-    std::copy(localStats_.begin(), localStats_.begin() + localStatsSize_, packet.begin() + PACKET_HEADER_BYTES);
-    length += localStatsSize_;
+    const bool sendLegacyStats = localStats_[0] == GlobalReadingStats::CURRENT_FILE_VERSION &&
+                                 peerStatsVersionCapability_ < GlobalReadingStats::CURRENT_FILE_VERSION;
+    const uint8_t statsSize = sendLegacyStats ? LEGACY_STATS_BYTES : localStatsSize_;
+    packet[6] = statsSize;
+    std::copy(localStats_.begin(), localStats_.begin() + statsSize, packet.begin() + PACKET_HEADER_BYTES);
+    if (sendLegacyStats) {
+      packet[PACKET_HEADER_BYTES] = LEGACY_STATS_VERSION;
+    }
+    length += statsSize;
   } else if (type == PacketType::NAME) {
     const char* name = SETTINGS.getEffectiveDeviceName();
     const size_t nameLength = std::min(std::strlen(name), static_cast<size_t>(MAX_DEVICE_NAME_BYTES));

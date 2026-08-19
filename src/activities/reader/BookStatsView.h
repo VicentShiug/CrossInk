@@ -24,7 +24,9 @@ void renderPerBookStatsPage(GfxRenderer& renderer, const MappedInputManager* map
                             bool showMoreButton);
 
 void renderGlobalStatsPage(GfxRenderer& renderer, const MappedInputManager* mappedInput, const char* screenTitle,
-                           const GlobalReadingStats& stats, bool showButtonHints, bool showMoreButton);
+                           const GlobalReadingStats& stats, bool showButtonHints, bool showMoreButton,
+                           uint32_t activeDailyReadingAnchorDay = 0,
+                           const DailyReadingSessionSeconds* activeDailyReadingSeconds = nullptr);
 
 void renderNoRtcCombinedStatsPage(GfxRenderer& renderer, const MappedInputManager* mappedInput,
                                   const std::string& bookTitle, const BookReadingStats& bookStats,

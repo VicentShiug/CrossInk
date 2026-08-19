@@ -666,7 +666,10 @@ bool MappedInputManager::wasReleased(const Button button) const {
       return true;
     }
 
-    if (!shouldUsePowerAsConfirmFallback() || !gpio.wasReleased(HalGPIO::BTN_POWER)) {
+    if (!shouldUsePowerAsConfirmFallback()) {
+      return false;
+    }
+    if (!syntheticPowerRelease && !gpio.wasReleased(HalGPIO::BTN_POWER)) {
       return false;
     }
 
@@ -681,14 +684,14 @@ bool MappedInputManager::wasReleased(const Button button) const {
       return false;
     }
 
-    const bool longPress = gpio.getHeldTime() >= SETTINGS.getPowerButtonLongPressDuration();
+    const bool longPress = getHeldTime() >= SETTINGS.getPowerButtonLongPressDuration();
     const auto action = longPress ? static_cast<CrossPointSettings::SHORT_PWRBTN>(SETTINGS.longPwrBtn)
                                   : static_cast<CrossPointSettings::SHORT_PWRBTN>(SETTINGS.shortPwrBtn);
     return !isPowerButtonActionAvailableOutsideReader(action);
   }
 
   if (button == Button::Power) {
-    if (!mapButton(button, &HalGPIO::wasReleased)) {
+    if (!syntheticPowerRelease && !mapButton(button, &HalGPIO::wasReleased)) {
       return false;
     }
 
@@ -756,10 +759,13 @@ bool MappedInputManager::wasAnyReleased() const {
     return true;
   }
 #endif
-  return gpio.wasAnyReleased();
+  return syntheticPowerRelease || gpio.wasAnyReleased();
 }
 
 unsigned long MappedInputManager::getHeldTime() const {
+  if (syntheticPowerRelease) {
+    return syntheticPowerReleaseHeldMs;
+  }
   unsigned long heldTime = gpio.getHeldTime();
 #if CROSSINK_APP_CAP_TOUCH
   if (!gpio.wasAnyPressed() && !gpio.wasAnyReleased() && touchHeldOverrideValid &&

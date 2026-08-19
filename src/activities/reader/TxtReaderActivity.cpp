@@ -126,6 +126,11 @@ void TxtReaderActivity::onEnter() {
   requestUpdate();
 }
 
+void TxtReaderActivity::resumeAfterClockSyncShortcut(const bool) {
+  sdFontSystem.ensureLoaded(renderer);
+  halTiltSensor.clearPendingEvents();
+}
+
 void TxtReaderActivity::onExit() {
   Activity::onExit();
 

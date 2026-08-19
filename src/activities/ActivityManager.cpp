@@ -27,6 +27,7 @@
 #include "network/NearbyBookTransferActivity.h"
 #include "network/NearbyStatsSyncActivity.h"
 #include "reader/ReaderActivity.h"
+#include "settings/ClockSyncActivity.h"
 #include "settings/OpdsServerListActivity.h"
 #include "settings/SettingsActivity.h"
 #include "util/FrontlightPanelActivity.h"
@@ -92,7 +93,7 @@ void ActivityManager::renderTaskLoop() {
 }
 
 void ActivityManager::loop() {
-  if (currentActivity) {
+  if (currentActivity && !suspendCurrentForClockSync) {
     mappedInput.setPowerAsConfirmInReaderMode(currentActivity->allowPowerAsConfirmInReaderMode());
 
     // Frontlight quick panel: top-edge down-swipe on home-key boards, except
@@ -174,6 +175,10 @@ void ActivityManager::loop() {
           stackActivities.pop_back();
         }
       } else if (pendingAction == PendingAction::Push) {
+        if (suspendCurrentForClockSync && currentActivity) {
+          currentActivity->suspendForClockSyncShortcut();
+        }
+        suspendCurrentForClockSync = false;
         // Move current activity to stack
         stackActivities.push_back(std::move(currentActivity));
       }
@@ -331,7 +336,12 @@ bool ActivityManager::resumeFileTransferFromNetworkBoot(const uint32_t payload) 
 }
 
 void ActivityManager::goToNearbyStatsSync() {
-  replaceActivity(std::make_unique<NearbyStatsSyncActivity>(renderer, mappedInput));
+  auto activity = makeUniqueNoThrow<NearbyStatsSyncActivity>(renderer, mappedInput);
+  if (!activity) {
+    LOG_ERR("ACT", "OOM: nearby Reading Stats sync activity");
+    return;
+  }
+  replaceActivity(std::move(activity));
 }
 
 void ActivityManager::goToSettings(const bool dismissOnUpSwipe) {
@@ -445,6 +455,44 @@ void ActivityManager::pushActivity(std::unique_ptr<Activity>&& activity) {
   pendingAction = PendingAction::Push;
 }
 
+bool ActivityManager::startClockSyncShortcut() {
+  if (!currentActivity || pendingAction != PendingAction::None || pendingActivity || currentActivity->resultHandler) {
+    LOG_DBG("ACT", "Clock sync shortcut ignored during an activity transition");
+    return false;
+  }
+  if (hasActivityNamed(ClockSyncActivity::NAME)) {
+    LOG_DBG("ACT", "Clock sync shortcut ignored while clock sync is already active");
+    return true;
+  }
+
+  const bool fromReader = currentActivity->canSnapshotForSleepOverlay();
+  auto clockSync = makeUniqueNoThrow<ClockSyncActivity>(renderer, mappedInput,
+                                                        ClockSyncActivity::Mode::KnownNetworksShortcut, fromReader);
+  if (!clockSync) {
+    LOG_ERR("ACT", "OOM: ClockSync shortcut activity");
+    return false;
+  }
+
+  currentActivity->resultHandler = [this](const ActivityResult& result) {
+    RenderLock lock;
+    if (currentActivity) {
+      currentActivity->resumeAfterClockSyncShortcut(!result.isCancelled);
+    }
+  };
+  suspendCurrentForClockSync = true;
+  pushActivity(std::move(clockSync));
+  return true;
+}
+
+void ActivityManager::notifyClockSynchronized(const uint32_t localDayIndex, const uint32_t localSecondOfDay) {
+  if (!currentActivity || currentActivity->name != ClockSyncActivity::NAME || stackActivities.empty() ||
+      !stackActivities.back()) {
+    return;
+  }
+  RenderLock lock;
+  stackActivities.back()->onClockSynchronized(localDayIndex, localSecondOfDay);
+}
+
 void ActivityManager::popActivity() {
   if (pendingActivity) {
     // Should never happen in practice
@@ -466,6 +514,11 @@ bool ActivityManager::isReaderActivity() const {
 
   return std::any_of(stackActivities.begin(), stackActivities.end(),
                      [](const auto& activity) { return activity && activity->isReaderActivity(); });
+}
+
+bool ActivityManager::currentActivitySupportsPowerDoubleClick() const {
+  return currentActivity && pendingAction == PendingAction::None &&
+         (currentActivity->isHomeActivity() || currentActivity->canSnapshotForSleepOverlay());
 }
 
 bool ActivityManager::readerPowerButtonOpensSettings() const {

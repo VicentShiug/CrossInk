@@ -21,6 +21,12 @@ BookStatsActivity::BookStatsActivity(GfxRenderer& renderer, MappedInputManager& 
       hasEstimatedTimeLeft(hasEstimatedTimeLeft),
       estimatedTimeLeftSeconds(estimatedTimeLeftSeconds) {}
 
+void BookStatsActivity::setActiveDailyReading(const uint32_t anchorDay,
+                                              const DailyReadingSessionSeconds& dailySeconds) {
+  activeDailyReadingAnchorDay = anchorDay;
+  activeDailyReadingSeconds = &dailySeconds;
+}
+
 BookStatsActivity::BookStatsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const std::string& title,
                                      const std::string& bookCachePath, const BookReadingStats& stats,
                                      const float progressPercent, const bool hasEstimatedTimeLeft,
@@ -431,10 +437,11 @@ void BookStatsActivity::render(RenderLock&&) {
       break;
     case Page::ThisDevice:
       renderGlobalStatsPage(renderer, &mappedInput, tr(STR_STATS_THIS_DEVICE_SCREEN), globalStats, true,
-                            showAllDevicesStats);
+                            showAllDevicesStats, activeDailyReadingAnchorDay, activeDailyReadingSeconds);
       break;
     case Page::AllDevices:
-      renderGlobalStatsPage(renderer, &mappedInput, tr(STR_STATS_ALL_DEVICES_SCREEN), allDevicesStats, true, false);
+      renderGlobalStatsPage(renderer, &mappedInput, tr(STR_STATS_ALL_DEVICES_SCREEN), allDevicesStats, true, false,
+                            activeDailyReadingAnchorDay, activeDailyReadingSeconds);
       break;
     case Page::EditDates:
       renderEditBookDatesPage(renderer, &mappedInput, bookTitle, stats, selectedEditField, true);

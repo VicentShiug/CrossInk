@@ -8,6 +8,11 @@ constexpr size_t READING_TIME_BUCKET_COUNT = 4;
 constexpr size_t READING_DAY_OF_WEEK_COUNT = 7;
 constexpr size_t READING_HISTORY_DAYS = 730;
 constexpr size_t READING_HISTORY_BYTES = (READING_HISTORY_DAYS + 7) / 8;
+constexpr size_t READING_DAILY_HISTORY_DAYS = 31;
+constexpr uint32_t READING_DAILY_UNIT_SECONDS = 15;
+
+using DailyReadingUnits = std::array<uint16_t, READING_DAILY_HISTORY_DAYS>;
+using DailyReadingSessionSeconds = std::array<uint32_t, READING_DAILY_HISTORY_DAYS>;
 
 enum class ReadingTimeBucket : uint8_t { Morning = 0, Afternoon, Evening, Night };
 
@@ -35,11 +40,14 @@ bool isValidReadingStatsDate(const ReadingStatsDate& date);
 int compareReadingStatsDate(const ReadingStatsDate& lhs, const ReadingStatsDate& rhs);
 void addDaysToReadingStatsDate(ReadingStatsDate& date, int delta);
 void addSecondsToReadingStatsDateTime(ReadingStatsDateTime& dt, uint32_t seconds);
+bool subtractSecondsFromReadingStatsDateTime(ReadingStatsDateTime& dt, uint32_t seconds);
+bool shiftReadingStatsDateTime(ReadingStatsDateTime& dt, int64_t seconds);
 uint32_t readingStatsDayIndex(const ReadingStatsDate& date);
 bool readingStatsDateFromDayIndex(uint32_t dayIndex, ReadingStatsDate& outDate);
 uint8_t readingStatsDayOfWeekIndex(const ReadingStatsDate& date);  // Monday = 0
 ReadingTimeBucket readingTimeBucketForHour(uint8_t hour);
 bool getCurrentLocalReadingStatsDateTime(ReadingStatsDateTime& outDateTime);
+bool getCurrentPreciseLocalReadingStatsDateTime(ReadingStatsDateTime& outDateTime);
 uint16_t readingSpanDaysInclusive(const ReadingStatsDate& start, const ReadingStatsDate& end);
 uint16_t readingSpanDaysElapsed(const ReadingStatsDate& start, const ReadingStatsDate& end);
 void formatReadingStatsShortDate(const ReadingStatsDate& date, char* buf, size_t len);
@@ -52,8 +60,23 @@ void recordReadingSpanIntoBuckets(std::array<uint32_t, READING_TIME_BUCKET_COUNT
 void markReadingHistoryDay(uint32_t& anchorDay, std::array<uint8_t, READING_HISTORY_BYTES>& bits, uint32_t dayIndex);
 void recordReadingSpanIntoHistory(uint32_t& anchorDay, std::array<uint8_t, READING_HISTORY_BYTES>& bits,
                                   const ReadingStatsDateTime& localStart, uint32_t seconds);
+void recordReadingSpanIntoDailyHistory(uint32_t& anchorDay,
+                                       DailyReadingUnits& dailyUnits,
+                                       const ReadingStatsDateTime& localStart, uint32_t seconds);
+void recordReadingSpanIntoDailySession(uint32_t& anchorDay, DailyReadingSessionSeconds& dailySeconds,
+                                       const ReadingStatsDateTime& localStart, uint32_t seconds);
 void mergeReadingHistory(uint32_t& targetAnchorDay, std::array<uint8_t, READING_HISTORY_BYTES>& targetBits,
                          uint32_t sourceAnchorDay, const std::array<uint8_t, READING_HISTORY_BYTES>& sourceBits);
+void mergeDailyReadingHistory(uint32_t& targetAnchorDay,
+                              DailyReadingUnits& targetUnits, uint32_t sourceAnchorDay,
+                              const DailyReadingUnits& sourceUnits);
+void mergeDailyReadingSession(uint32_t& targetAnchorDay, DailyReadingUnits& targetUnits,
+                              uint32_t sourceAnchorDay, const DailyReadingSessionSeconds& sourceSeconds);
+void rebaseDailyReadingHistory(uint32_t& anchorDay, DailyReadingUnits& dailyUnits, uint32_t newAnchorDay);
+void rebaseDailyReadingSession(uint32_t& anchorDay, DailyReadingSessionSeconds& dailySeconds, uint32_t newAnchorDay);
+uint32_t dailyReadingSecondsForDay(uint32_t anchorDay, const DailyReadingUnits& dailyUnits, uint32_t dayIndex);
+uint32_t dailySessionSecondsForDay(uint32_t anchorDay, const DailyReadingSessionSeconds& dailySeconds,
+                                   uint32_t dayIndex);
 uint16_t computeReadingHistoryLongestStreak(uint32_t anchorDay, const std::array<uint8_t, READING_HISTORY_BYTES>& bits);
 uint16_t computeReadingHistoryCurrentStreak(uint32_t anchorDay, const std::array<uint8_t, READING_HISTORY_BYTES>& bits,
                                             const ReadingStatsDate* today);

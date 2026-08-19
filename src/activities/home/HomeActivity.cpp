@@ -7,6 +7,7 @@
 #include <HalDisplay.h>
 #include <HalStorage.h>
 #include <I18n.h>
+#include <Memory.h>
 #include <Serialization.h>
 #include <Utf8.h>
 #include <Xtc.h>
@@ -32,6 +33,7 @@
 #include "RecentBookProgress.h"
 #include "RecentBooksStore.h"
 #include "SavedItemsHomeActivity.h"
+#include "SdCardFontSystem.h"
 #include "components/UITheme.h"
 #include "components/themes/dashboard/DashboardTheme.h"
 #include "components/themes/lyra/LyraCarouselTheme.h"
@@ -995,6 +997,17 @@ void HomeActivity::onExit() {
   freeCarouselFrames();
   carouselWarmupPending = false;
 }
+
+void HomeActivity::onClockSynchronized(const uint32_t localDayIndex, const uint32_t) {
+  ReadingStatsDate today;
+  if (!readingStatsDateFromDayIndex(localDayIndex, today)) {
+    return;
+  }
+  globalStats.rebaseDailyReadingToDate(today);
+  allDevicesGlobalStats.rebaseDailyReadingToDate(today);
+}
+
+void HomeActivity::resumeAfterClockSyncShortcut(const bool) { sdFontSystem.ensureLoaded(renderer); }
 
 bool HomeActivity::storeCoverBuffer() {
   // render() must have already set the cover rect; without it we'd be back to
@@ -2127,38 +2140,45 @@ void HomeActivity::onReadingStatsOpen() {
   const std::string cachePath =
       FsHelpers::hasEpubExtension(bookPath) ? Epub::cachePathForFilePath(bookPath, "/.crosspoint") : std::string{};
   if (showAllDevicesStats) {
-    startActivityForResult(std::make_unique<BookStatsActivity>(renderer, mappedInput, bookTitle, cachePath,
-                                                               currentBookStats, currentBookProgressPercent, false, 0,
-                                                               globalStats, allDevicesGlobalStats, true),
-                           [this](const ActivityResult& result) {
-                             mappedInput.suppressNextConfirmRelease();
-                             const auto* statsResult = std::get_if<ReadingStatsResult>(&result.data);
-                             if (statsResult && statsResult->changed) {
-                               globalStats = GlobalReadingStats::load();
-                               showAllDevicesStats = GlobalReadingStats::hasSyncedStats();
-                               allDevicesGlobalStats =
-                                   showAllDevicesStats ? GlobalReadingStats::loadAggregated(globalStats) : globalStats;
-                               bookStatsCached = false;
-                               updateHighlightedBookContext();
-                             }
-                             requestUpdate();
-                           });
+    auto statsActivity = makeUniqueNoThrow<BookStatsActivity>(
+        renderer, mappedInput, bookTitle, cachePath, currentBookStats, currentBookProgressPercent, false, 0, globalStats,
+        allDevicesGlobalStats, true);
+    if (!statsActivity) {
+      LOG_ERR("HOME", "OOM: Reading Stats activity");
+      return;
+    }
+    startActivityForResult(std::move(statsActivity), [this](const ActivityResult& result) {
+      mappedInput.suppressNextConfirmRelease();
+      const auto* statsResult = std::get_if<ReadingStatsResult>(&result.data);
+      if (statsResult && statsResult->changed) {
+        globalStats = GlobalReadingStats::load();
+        showAllDevicesStats = GlobalReadingStats::hasSyncedStats();
+        allDevicesGlobalStats = showAllDevicesStats ? GlobalReadingStats::loadAggregated(globalStats) : globalStats;
+        bookStatsCached = false;
+        updateHighlightedBookContext();
+      }
+      requestUpdate();
+    });
   } else {
-    startActivityForResult(
-        std::make_unique<BookStatsActivity>(renderer, mappedInput, bookTitle, cachePath, currentBookStats,
-                                            currentBookProgressPercent, false, 0, globalStats, true),
-        [this](const ActivityResult& result) {
-          mappedInput.suppressNextConfirmRelease();
-          const auto* statsResult = std::get_if<ReadingStatsResult>(&result.data);
-          if (statsResult && statsResult->changed) {
-            globalStats = GlobalReadingStats::load();
-            showAllDevicesStats = GlobalReadingStats::hasSyncedStats();
-            allDevicesGlobalStats = showAllDevicesStats ? GlobalReadingStats::loadAggregated(globalStats) : globalStats;
-            bookStatsCached = false;
-            updateHighlightedBookContext();
-          }
-          requestUpdate();
-        });
+    auto statsActivity = makeUniqueNoThrow<BookStatsActivity>(renderer, mappedInput, bookTitle, cachePath,
+                                                               currentBookStats, currentBookProgressPercent, false, 0,
+                                                               globalStats, true);
+    if (!statsActivity) {
+      LOG_ERR("HOME", "OOM: Reading Stats activity");
+      return;
+    }
+    startActivityForResult(std::move(statsActivity), [this](const ActivityResult& result) {
+      mappedInput.suppressNextConfirmRelease();
+      const auto* statsResult = std::get_if<ReadingStatsResult>(&result.data);
+      if (statsResult && statsResult->changed) {
+        globalStats = GlobalReadingStats::load();
+        showAllDevicesStats = GlobalReadingStats::hasSyncedStats();
+        allDevicesGlobalStats = showAllDevicesStats ? GlobalReadingStats::loadAggregated(globalStats) : globalStats;
+        bookStatsCached = false;
+        updateHighlightedBookContext();
+      }
+      requestUpdate();
+    });
   }
 }
 

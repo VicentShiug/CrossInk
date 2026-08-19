@@ -5,6 +5,33 @@ All POD fields are written in the ESP32 little-endian representation used by
 `Serialization.h`; strings are length-prefixed UTF-8 unless a format notes a
 fixed-size char buffer.
 
+## `/.crosspoint/global_stats.bin`
+
+### Version 4
+
+The device-wide Reading Stats file uses a fixed little-endian layout. Version 4
+keeps the complete version 3 payload as its prefix and appends a rolling 31-day
+reading-time history:
+
+```text
+[0]       u8  version (4)
+[1-158]       version 3 fields
+[159-162] u32 dailyHistoryAnchorDay
+[163-224] u16 dailyReadingUnits[31]
+```
+
+`dailyHistoryAnchorDay` is the number of days since 2000-01-01 for element
+zero. Element `n` contains the reading time for `anchor - n` days in 15-second
+units. Each element saturates at 65,535 units (about 273 hours), leaving enough
+headroom when multiple readers are aggregated while keeping the complete file
+at 225 bytes so it still fits in one ESP-NOW Reading Stats sync packet. Active
+reader sessions accumulate exact seconds in memory and convert once when saved.
+
+Versions 1 (13 bytes), 2 (17 bytes), and 3 (159 bytes) remain readable. Their
+missing fields are initialized to zero, and the next successful save writes
+version 4. Files from other devices under `/.crosspoint/synced_stats/` use the
+same format.
+
 ## `book.bin`
 
 ### Version 9

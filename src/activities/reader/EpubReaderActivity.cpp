@@ -1384,19 +1384,110 @@ void EpubReaderActivity::pauseReadingPaceTimer(const char* reason) {
     recordCurrentPageReadingTime(reason);
   }
   pageShownAtMs = 0UL;
+  hasPageShownLocalDateTime = false;
   paceSampleWarmupPending = true;
+}
+
+void EpubReaderActivity::startReadingPaceTimer() {
+  pageShownAtMs = millis();
+  hasPageShownLocalDateTime =
+      SETTINGS.clockDateHasBeenSynced && getCurrentPreciseLocalReadingStatsDateTime(pageShownLocalDateTime);
 }
 
 void EpubReaderActivity::resumeReadingPaceTimer(const char*) {
   if (activeFootnotePreview) {
     pageShownAtMs = 0UL;
+    hasPageShownLocalDateTime = false;
     return;
   }
   if (section && section->pageCount > 0 && section->currentPage >= 0 && section->currentPage < section->pageCount) {
-    pageShownAtMs = millis();
+    startReadingPaceTimer();
   } else {
     pageShownAtMs = 0UL;
+    hasPageShownLocalDateTime = false;
   }
+}
+
+void EpubReaderActivity::suspendForClockSyncShortcut() {
+  pauseReadingPaceTimer("clock_sync_shortcut");
+  if (section && section->isBuilding()) {
+    // Incremental layout keeps its parser and writer handles open. The clock
+    // flow needs SD access for saved Wi-Fi, settings, and global stats; the
+    // section reopens these handles lazily when its build resumes.
+    section->releaseBuildFile();
+  }
+  clockSyncPreviousDateWasTrusted = SETTINGS.clockDateHasBeenSynced;
+  hasClockSyncPreviousLocalDateTime =
+      clockSyncPreviousDateWasTrusted &&
+      (getCurrentPreciseLocalReadingStatsDateTime(clockSyncPreviousLocalDateTime) ||
+       getCurrentLocalReadingStatsDateTime(clockSyncPreviousLocalDateTime));
+  clockSyncSuspendedAtMs = millis();
+}
+
+void EpubReaderActivity::onClockSynchronized(const uint32_t localDayIndex, const uint32_t localSecondOfDay) {
+  ReadingStatsDateTime syncedDateTime;
+  if (localSecondOfDay >= 24u * 3600u ||
+      !readingStatsDateFromDayIndex(localDayIndex, syncedDateTime.date)) {
+    LOG_ERR("ERS", "Invalid synchronized clock value for Reading Stats");
+    return;
+  }
+  syncedDateTime.hour = static_cast<uint8_t>(localSecondOfDay / 3600u);
+  syncedDateTime.minute = static_cast<uint8_t>((localSecondOfDay % 3600u) / 60u);
+  syncedDateTime.second = static_cast<uint8_t>(localSecondOfDay % 60u);
+
+  if (hasClockSyncPreviousLocalDateTime) {
+    constexpr int64_t secondsPerDay = 24 * 3600;
+    ReadingStatsDateTime projectedPreviousDateTime = clockSyncPreviousLocalDateTime;
+    addSecondsToReadingStatsDateTime(projectedPreviousDateTime, (millis() - clockSyncSuspendedAtMs) / 1000u);
+    const int64_t previousAbsoluteSeconds =
+        static_cast<int64_t>(readingStatsDayIndex(projectedPreviousDateTime.date)) * secondsPerDay +
+        static_cast<int64_t>(projectedPreviousDateTime.hour) * 3600 +
+        static_cast<int64_t>(projectedPreviousDateTime.minute) * 60 + projectedPreviousDateTime.second;
+    const int64_t syncedAbsoluteSeconds = static_cast<int64_t>(localDayIndex) * secondsPerDay + localSecondOfDay;
+    const int64_t clockCorrectionSeconds = syncedAbsoluteSeconds - previousAbsoluteSeconds;
+    if (hasSessionStartLocalDateTime &&
+        !shiftReadingStatsDateTime(sessionStartLocalDateTime, clockCorrectionSeconds)) {
+      LOG_ERR("ERS", "Could not shift the active Reading Stats session after clock sync");
+      hasSessionStartLocalDateTime = false;
+    }
+
+    // Existing per-day buckets were recorded against a previously trusted
+    // clock. Preserve those dates; a sub-day correction crossing midnight is
+    // not enough information to redistribute already aggregated intervals.
+    rebaseDailyReadingSession(sessionDailyReadingAnchorDay, sessionDailyReadingSeconds, localDayIndex);
+  } else if (!clockSyncPreviousDateWasTrusted) {
+    ReadingStatsDateTime sessionEnd = syncedDateTime;
+    if (!subtractSecondsFromReadingStatsDateTime(sessionEnd, (millis() - clockSyncSuspendedAtMs) / 1000u)) {
+      LOG_ERR("ERS", "Could not align the Reading Stats suspension time after first clock sync");
+      return;
+    }
+    ReadingStatsDateTime sessionStart = sessionEnd;
+    if (!subtractSecondsFromReadingStatsDateTime(sessionStart, sessionReadingSeconds)) {
+      LOG_ERR("ERS", "Could not align the active Reading Stats session after clock sync");
+      return;
+    }
+    sessionStartLocalDateTime = sessionStart;
+    hasSessionStartLocalDateTime = true;
+    sessionDailyReadingAnchorDay = 0;
+    sessionDailyReadingSeconds.fill(0);
+    recordReadingSpanIntoDailySession(sessionDailyReadingAnchorDay, sessionDailyReadingSeconds, sessionStart,
+                                      sessionReadingSeconds);
+  } else {
+    // A transient RTC read failure must not make a previously trusted session
+    // look like a first-time sync and compress all of its paused intervals.
+    LOG_ERR("ERS", "Could not read the trusted pre-sync clock; preserving the active Reading Stats session");
+    rebaseDailyReadingSession(sessionDailyReadingAnchorDay, sessionDailyReadingSeconds, localDayIndex);
+  }
+  hasClockSyncPreviousLocalDateTime = false;
+  clockSyncPreviousDateWasTrusted = false;
+  globalStats.rebaseDailyReadingToDate(syncedDateTime.date);
+}
+
+void EpubReaderActivity::resumeAfterClockSyncShortcut(const bool clockWasSynced) {
+  ensureReaderSdFontLoaded(renderer);
+  halTiltSensor.clearPendingEvents();
+  (void)clockWasSynced;
+  resumeReadingPaceTimer("clock_sync_shortcut_return");
 }
 
 void EpubReaderActivity::armReadingPaceWarmup(const char*) { paceSampleWarmupPending = true; }
@@ -1440,13 +1531,19 @@ bool EpubReaderActivity::currentPageReadingSecondsForStats(uint32_t& seconds, co
 void EpubReaderActivity::recordCurrentPageReadingTime(const char* source) {
   if (activeFootnotePreview) {
     pageShownAtMs = 0UL;
+    hasPageShownLocalDateTime = false;
     return;
   }
   uint32_t seconds = 0;
   if (currentPageReadingSecondsForStats(seconds, source)) {
     sessionReadingSeconds = sessionReadingSeconds > UINT32_MAX - seconds ? UINT32_MAX : sessionReadingSeconds + seconds;
+    if (hasPageShownLocalDateTime) {
+      recordReadingSpanIntoDailySession(sessionDailyReadingAnchorDay, sessionDailyReadingSeconds,
+                                        pageShownLocalDateTime, seconds);
+    }
   }
   pageShownAtMs = 0UL;
+  hasPageShownLocalDateTime = false;
 }
 
 void EpubReaderActivity::recordForwardPagePaceSample(uint32_t seconds, const char* source) {
@@ -2091,6 +2188,8 @@ void EpubReaderActivity::onEnter() {
 #endif
   armReadingPaceWarmup("reader_open");
   sessionReadingSeconds = 0;
+  sessionDailyReadingAnchorDay = 0;
+  sessionDailyReadingSeconds.fill(0);
   hasSessionStartLocalDateTime = getCurrentLocalReadingStatsDateTime(sessionStartLocalDateTime);
 
   globalStats = GlobalReadingStats::load();
@@ -2150,8 +2249,9 @@ void EpubReaderActivity::onExit() {
       globalStats.totalReadingSeconds += elapsedSecs;
       if (hasSessionStartLocalDateTime) {
         stats.recordReadingSpan(sessionStartLocalDateTime, elapsedSecs);
-        globalStats.recordReadingSpan(sessionStartLocalDateTime, elapsedSecs);
+        globalStats.recordReadingSpan(sessionStartLocalDateTime, elapsedSecs, false);
       }
+      globalStats.mergeDailyReadingSession(sessionDailyReadingAnchorDay, sessionDailyReadingSeconds);
       if (elapsedSecs >= 120 && !stats.startDateManual && !stats.startDate.isValid() && hasSessionStartLocalDateTime) {
         stats.startDate = sessionStartLocalDateTime.date;
       }
@@ -3336,6 +3436,7 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
       break;
     }
     case EpubReaderMenuActivity::MenuAction::READING_STATS: {
+      pauseReadingPaceTimer("book_stats");
       // Include elapsed time from the current session in the display stats.
       BookReadingStats displayStats = stats;
       if (SETTINGS.shouldTrackReadingStats()) {
@@ -3355,18 +3456,35 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
       const bool hasSyncedStats = GlobalReadingStats::hasSyncedStats();
       const GlobalReadingStats displayAllDevicesStats =
           hasSyncedStats ? GlobalReadingStats::loadAggregated(globalStats) : GlobalReadingStats{};
-      pauseReadingPaceTimer("book_stats");
       if (hasSyncedStats) {
+        auto statsActivity =
+            makeUniqueNoThrow<BookStatsActivity>(renderer, mappedInput, epub->getTitle(), epub->getCachePath(),
+                                                 displayStats, getCurrentBookProgressPercent(), hasEstimatedTimeLeft,
+                                                 estimatedTimeLeftSeconds, globalStats, displayAllDevicesStats);
+        if (!statsActivity) {
+          LOG_ERR("ERS", "OOM: Reading Stats activity");
+          resumeReadingPaceTimer("book_stats_oom");
+          requestUpdate();
+          break;
+        }
+        statsActivity->setActiveDailyReading(sessionDailyReadingAnchorDay, sessionDailyReadingSeconds);
         startActivityForResult(
-            std::make_unique<BookStatsActivity>(renderer, mappedInput, epub->getTitle(), epub->getCachePath(),
-                                                displayStats, getCurrentBookProgressPercent(), hasEstimatedTimeLeft,
-                                                estimatedTimeLeftSeconds, globalStats, displayAllDevicesStats),
+            std::move(statsActivity),
             [this](const ActivityResult&) { handleBookStatsReturn(); });
       } else {
+        auto statsActivity =
+            makeUniqueNoThrow<BookStatsActivity>(renderer, mappedInput, epub->getTitle(), epub->getCachePath(),
+                                                 displayStats, getCurrentBookProgressPercent(), hasEstimatedTimeLeft,
+                                                 estimatedTimeLeftSeconds, globalStats);
+        if (!statsActivity) {
+          LOG_ERR("ERS", "OOM: Reading Stats activity");
+          resumeReadingPaceTimer("book_stats_oom");
+          requestUpdate();
+          break;
+        }
+        statsActivity->setActiveDailyReading(sessionDailyReadingAnchorDay, sessionDailyReadingSeconds);
         startActivityForResult(
-            std::make_unique<BookStatsActivity>(renderer, mappedInput, epub->getTitle(), epub->getCachePath(),
-                                                displayStats, getCurrentBookProgressPercent(), hasEstimatedTimeLeft,
-                                                estimatedTimeLeftSeconds, globalStats),
+            std::move(statsActivity),
             [this](const ActivityResult&) { handleBookStatsReturn(); });
       }
       break;
@@ -3950,6 +4068,8 @@ void EpubReaderActivity::resetReadingPaceData() {
 void EpubReaderActivity::resetCurrentBookStatsAfterDelete() {
   stats = BookReadingStats{};
   sessionReadingSeconds = 0;
+  sessionDailyReadingAnchorDay = 0;
+  sessionDailyReadingSeconds.fill(0);
   sessionPaceSampleSeconds = 0;
   sessionPaceSampleCount = 0;
   pendingReadFolderMove = false;
@@ -5304,7 +5424,12 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     if (heapShapeRedrawStages & HEAP_SHAPE_REDRAW_DICT) {
       MemoryBudget::logHeapShape("dict.reader_redrawn");
     }
-    pageShownAtMs = activeFootnotePreview ? 0UL : millis();
+    if (activeFootnotePreview) {
+      pageShownAtMs = 0UL;
+      hasPageShownLocalDateTime = false;
+    } else {
+      startReadingPaceTimer();
+    }
   }
   if (!activeFootnotePreview) {
     const int totalPages = section->estimatedTotalPages();

@@ -2,6 +2,9 @@
 
 #include <HalClock.h>
 
+#include <algorithm>
+#include <cstdio>
+
 #include "CrossPointSettings.h"
 
 namespace {
@@ -23,6 +26,104 @@ void setBit(std::array<uint8_t, READING_HISTORY_BYTES>& bits, const size_t bitIn
 }
 
 void clearBits(std::array<uint8_t, READING_HISTORY_BYTES>& bits) { bits.fill(0); }
+
+template <typename T>
+bool hasDailyReading(const std::array<T, READING_DAILY_HISTORY_DAYS>& values) {
+  return std::any_of(values.begin(), values.end(), [](const T value) { return value != 0; });
+}
+
+template <typename T>
+void shiftDailyHistoryOlder(std::array<T, READING_DAILY_HISTORY_DAYS>& values, const size_t shiftDays) {
+  if (shiftDays == 0) {
+    return;
+  }
+  if (shiftDays >= values.size()) {
+    values.fill(0);
+    return;
+  }
+
+  for (size_t index = values.size(); index-- > shiftDays;) {
+    values[index] = values[index - shiftDays];
+  }
+  std::fill_n(values.begin(), shiftDays, static_cast<T>(0));
+}
+
+template <typename T>
+void moveDailyHistoryAnchor(uint32_t& anchorDay, std::array<T, READING_DAILY_HISTORY_DAYS>& values,
+                            const uint32_t newAnchorDay) {
+  if (!hasDailyReading(values)) {
+    anchorDay = newAnchorDay;
+    values.fill(0);
+    return;
+  }
+  if (newAnchorDay > anchorDay) {
+    shiftDailyHistoryOlder(values, newAnchorDay - anchorDay);
+  } else if (newAnchorDay < anchorDay) {
+    const size_t shiftDays = anchorDay - newAnchorDay;
+    if (shiftDays >= values.size()) {
+      values.fill(0);
+    } else {
+      for (size_t index = 0; index + shiftDays < values.size(); ++index) {
+        values[index] = values[index + shiftDays];
+      }
+      std::fill(values.end() - shiftDays, values.end(), static_cast<T>(0));
+    }
+  }
+  anchorDay = newAnchorDay;
+}
+
+uint16_t addDailyUnitsSaturated(const uint16_t current, const uint32_t units) {
+  const uint32_t sum = static_cast<uint32_t>(current) + units;
+  return static_cast<uint16_t>(std::min<uint32_t>(sum, UINT16_MAX));
+}
+
+uint32_t addDailySecondsSaturated(const uint32_t current, const uint32_t seconds) {
+  return UINT32_MAX - current < seconds ? UINT32_MAX : current + seconds;
+}
+
+uint16_t readingSecondsToDailyUnits(const uint32_t seconds) {
+  const uint64_t rounded = (static_cast<uint64_t>(seconds) + READING_DAILY_UNIT_SECONDS / 2u) /
+                           READING_DAILY_UNIT_SECONDS;
+  return static_cast<uint16_t>(std::min<uint64_t>(rounded, UINT16_MAX));
+}
+
+uint32_t dailyUnitsToReadingSeconds(const uint16_t units) {
+  return static_cast<uint32_t>(units) * READING_DAILY_UNIT_SECONDS;
+}
+
+template <typename T, typename AddSegment>
+void recordDailySpan(uint32_t& anchorDay, std::array<T, READING_DAILY_HISTORY_DAYS>& values,
+                     const ReadingStatsDateTime& localStart, const uint32_t seconds, AddSegment addSegment) {
+  if (!localStart.isValid() || seconds == 0) {
+    return;
+  }
+
+  ReadingStatsDateTime cursor = localStart;
+  uint32_t remaining = seconds;
+  while (remaining > 0) {
+    const uint32_t dayIndex = readingStatsDayIndex(cursor.date);
+    if (!hasDailyReading(values)) {
+      anchorDay = dayIndex;
+      values.fill(0);
+    } else if (dayIndex > anchorDay) {
+      shiftDailyHistoryOlder(values, dayIndex - anchorDay);
+      anchorDay = dayIndex;
+    }
+
+    const uint32_t secondsUntilMidnight =
+        (24u * 3600u) - (static_cast<uint32_t>(cursor.hour) * 3600u + static_cast<uint32_t>(cursor.minute) * 60u +
+                         static_cast<uint32_t>(cursor.second));
+    const uint32_t segment = std::min(remaining, secondsUntilMidnight);
+    if (dayIndex <= anchorDay) {
+      const uint32_t dayOffset = anchorDay - dayIndex;
+      if (dayOffset < values.size()) {
+        addSegment(values[dayOffset], segment);
+      }
+    }
+    remaining -= segment;
+    addSecondsToReadingStatsDateTime(cursor, segment);
+  }
+}
 
 void shiftHistoryOlder(std::array<uint8_t, READING_HISTORY_BYTES>& bits, const size_t shiftDays) {
   if (shiftDays == 0) {
@@ -60,6 +161,29 @@ uint32_t secondsUntilNextBucketBoundary(const ReadingStatsDateTime& dt) {
     return 1;
   }
   return nextBoundarySecondOfDay - currentSecondOfDay;
+}
+
+bool applyConfiguredUtcOffset(ReadingStatsDateTime& dateTime) {
+  if (!dateTime.isValid()) {
+    return false;
+  }
+
+  const int offsetQuarterHours = static_cast<int>(SETTINGS.clockUtcOffsetQ) - 48;
+  const int offsetMinutes = offsetQuarterHours * 15;
+  int totalMinutes = static_cast<int>(dateTime.hour) * 60 + static_cast<int>(dateTime.minute) + offsetMinutes;
+
+  while (totalMinutes < 0) {
+    addDaysToReadingStatsDate(dateTime.date, -1);
+    totalMinutes += 24 * 60;
+  }
+  while (totalMinutes >= 24 * 60) {
+    addDaysToReadingStatsDate(dateTime.date, 1);
+    totalMinutes -= 24 * 60;
+  }
+
+  dateTime.hour = static_cast<uint8_t>(totalMinutes / 60);
+  dateTime.minute = static_cast<uint8_t>(totalMinutes % 60);
+  return dateTime.isValid();
 }
 }  // namespace
 
@@ -163,6 +287,56 @@ void addSecondsToReadingStatsDateTime(ReadingStatsDateTime& dt, uint32_t seconds
   dt.second = static_cast<uint8_t>(secondOfDay % 60u);
 }
 
+bool subtractSecondsFromReadingStatsDateTime(ReadingStatsDateTime& dt, const uint32_t seconds) {
+  if (!dt.isValid()) {
+    return false;
+  }
+
+  constexpr uint64_t secondsPerDay = 24u * 3600u;
+  const uint64_t absoluteSeconds = static_cast<uint64_t>(readingStatsDayIndex(dt.date)) * secondsPerDay +
+                                   static_cast<uint32_t>(dt.hour) * 3600u +
+                                   static_cast<uint32_t>(dt.minute) * 60u + dt.second;
+  if (seconds > absoluteSeconds) {
+    return false;
+  }
+
+  const uint64_t adjustedSeconds = absoluteSeconds - seconds;
+  if (!readingStatsDateFromDayIndex(static_cast<uint32_t>(adjustedSeconds / secondsPerDay), dt.date)) {
+    return false;
+  }
+  uint32_t secondOfDay = static_cast<uint32_t>(adjustedSeconds % secondsPerDay);
+  dt.hour = static_cast<uint8_t>(secondOfDay / 3600u);
+  secondOfDay %= 3600u;
+  dt.minute = static_cast<uint8_t>(secondOfDay / 60u);
+  dt.second = static_cast<uint8_t>(secondOfDay % 60u);
+  return true;
+}
+
+bool shiftReadingStatsDateTime(ReadingStatsDateTime& dt, const int64_t seconds) {
+  if (!dt.isValid() || dt.hour >= 24 || dt.minute >= 60 || dt.second >= 60) {
+    return false;
+  }
+
+  constexpr int64_t secondsPerDay = 24 * 3600;
+  const int64_t absoluteSeconds = static_cast<int64_t>(readingStatsDayIndex(dt.date)) * secondsPerDay +
+                                  static_cast<int64_t>(dt.hour) * 3600 +
+                                  static_cast<int64_t>(dt.minute) * 60 + dt.second;
+  const int64_t adjustedSeconds = absoluteSeconds + seconds;
+  if (adjustedSeconds < 0 || adjustedSeconds / secondsPerDay > UINT32_MAX) {
+    return false;
+  }
+
+  if (!readingStatsDateFromDayIndex(static_cast<uint32_t>(adjustedSeconds / secondsPerDay), dt.date)) {
+    return false;
+  }
+  uint32_t secondOfDay = static_cast<uint32_t>(adjustedSeconds % secondsPerDay);
+  dt.hour = static_cast<uint8_t>(secondOfDay / 3600u);
+  secondOfDay %= 3600u;
+  dt.minute = static_cast<uint8_t>(secondOfDay / 60u);
+  dt.second = static_cast<uint8_t>(secondOfDay % 60u);
+  return true;
+}
+
 uint32_t readingStatsDayIndex(const ReadingStatsDate& date) {
   uint32_t dayIndex = 0;
   for (uint16_t year = 2000; year < date.year; ++year) {
@@ -243,27 +417,31 @@ bool getCurrentLocalReadingStatsDateTime(ReadingStatsDateTime& outDateTime) {
   outDateTime.hour = hour;
   outDateTime.minute = minute;
   outDateTime.second = 0;
-  if (!outDateTime.isValid()) {
+  if (!applyConfiguredUtcOffset(outDateTime)) {
+    outDateTime = {};
+    return false;
+  }
+  return true;
+}
+
+bool getCurrentPreciseLocalReadingStatsDateTime(ReadingStatsDateTime& outDateTime) {
+  uint16_t year = 0;
+  uint8_t month = 0;
+  uint8_t day = 0;
+  uint8_t hour = 0;
+  uint8_t minute = 0;
+  uint8_t second = 0;
+  if (!halClock.getPreciseDateTime(year, month, day, hour, minute, second)) {
     outDateTime = {};
     return false;
   }
 
-  const int offsetQuarterHours = static_cast<int>(SETTINGS.clockUtcOffsetQ) - 48;
-  const int offsetMinutes = offsetQuarterHours * 15;
-  int totalMinutes = static_cast<int>(outDateTime.hour) * 60 + static_cast<int>(outDateTime.minute) + offsetMinutes;
-
-  while (totalMinutes < 0) {
-    addDaysToReadingStatsDate(outDateTime.date, -1);
-    totalMinutes += 24 * 60;
+  outDateTime = {{year, month, day}, hour, minute, second};
+  if (!applyConfiguredUtcOffset(outDateTime)) {
+    outDateTime = {};
+    return false;
   }
-  while (totalMinutes >= 24 * 60) {
-    addDaysToReadingStatsDate(outDateTime.date, 1);
-    totalMinutes -= 24 * 60;
-  }
-
-  outDateTime.hour = static_cast<uint8_t>(totalMinutes / 60);
-  outDateTime.minute = static_cast<uint8_t>(totalMinutes % 60);
-  return outDateTime.isValid();
+  return true;
 }
 
 uint16_t readingSpanDaysInclusive(const ReadingStatsDate& start, const ReadingStatsDate& end) {
@@ -391,6 +569,22 @@ void recordReadingSpanIntoHistory(uint32_t& anchorDay, std::array<uint8_t, READI
   }
 }
 
+void recordReadingSpanIntoDailyHistory(uint32_t& anchorDay,
+                                       DailyReadingUnits& dailyUnits,
+                                       const ReadingStatsDateTime& localStart, const uint32_t seconds) {
+  recordDailySpan(anchorDay, dailyUnits, localStart, seconds, [](uint16_t& units, const uint32_t segmentSeconds) {
+    units = addDailyUnitsSaturated(units, readingSecondsToDailyUnits(segmentSeconds));
+  });
+}
+
+void recordReadingSpanIntoDailySession(uint32_t& anchorDay, DailyReadingSessionSeconds& dailySeconds,
+                                       const ReadingStatsDateTime& localStart, const uint32_t seconds) {
+  recordDailySpan(anchorDay, dailySeconds, localStart, seconds,
+                  [](uint32_t& savedSeconds, const uint32_t segmentSeconds) {
+                    savedSeconds = addDailySecondsSaturated(savedSeconds, segmentSeconds);
+                  });
+}
+
 void mergeReadingHistory(uint32_t& targetAnchorDay, std::array<uint8_t, READING_HISTORY_BYTES>& targetBits,
                          const uint32_t sourceAnchorDay, const std::array<uint8_t, READING_HISTORY_BYTES>& sourceBits) {
   if (sourceAnchorDay == 0 && !isBitSet(sourceBits, 0)) {
@@ -421,6 +615,97 @@ void mergeReadingHistory(uint32_t& targetAnchorDay, std::array<uint8_t, READING_
       setBit(targetBits, static_cast<size_t>(delta));
     }
   }
+}
+
+void mergeDailyReadingHistory(uint32_t& targetAnchorDay, DailyReadingUnits& targetUnits,
+                              const uint32_t sourceAnchorDay, const DailyReadingUnits& sourceUnits) {
+  if (!hasDailyReading(sourceUnits)) {
+    return;
+  }
+
+  if (!hasDailyReading(targetUnits)) {
+    targetAnchorDay = sourceAnchorDay;
+    targetUnits = sourceUnits;
+    return;
+  }
+
+  if (sourceAnchorDay > targetAnchorDay) {
+    shiftDailyHistoryOlder(targetUnits, sourceAnchorDay - targetAnchorDay);
+    targetAnchorDay = sourceAnchorDay;
+  }
+
+  for (size_t sourceIndex = 0; sourceIndex < sourceUnits.size(); ++sourceIndex) {
+    const uint16_t units = sourceUnits[sourceIndex];
+    if (units == 0 || sourceAnchorDay < sourceIndex) {
+      continue;
+    }
+    const uint32_t sourceDay = sourceAnchorDay - static_cast<uint32_t>(sourceIndex);
+    if (sourceDay > targetAnchorDay) {
+      continue;
+    }
+    const uint32_t targetIndex = targetAnchorDay - sourceDay;
+    if (targetIndex < targetUnits.size()) {
+      targetUnits[targetIndex] = addDailyUnitsSaturated(targetUnits[targetIndex], units);
+    }
+  }
+}
+
+void mergeDailyReadingSession(uint32_t& targetAnchorDay, DailyReadingUnits& targetUnits,
+                              const uint32_t sourceAnchorDay, const DailyReadingSessionSeconds& sourceSeconds) {
+  if (!hasDailyReading(sourceSeconds)) {
+    return;
+  }
+
+  if (!hasDailyReading(targetUnits)) {
+    targetAnchorDay = sourceAnchorDay;
+    targetUnits.fill(0);
+  } else if (sourceAnchorDay > targetAnchorDay) {
+    shiftDailyHistoryOlder(targetUnits, sourceAnchorDay - targetAnchorDay);
+    targetAnchorDay = sourceAnchorDay;
+  }
+
+  for (size_t sourceIndex = 0; sourceIndex < sourceSeconds.size(); ++sourceIndex) {
+    const uint32_t seconds = sourceSeconds[sourceIndex];
+    if (seconds == 0 || sourceAnchorDay < sourceIndex) {
+      continue;
+    }
+    const uint32_t sourceDay = sourceAnchorDay - static_cast<uint32_t>(sourceIndex);
+    if (sourceDay > targetAnchorDay) {
+      continue;
+    }
+    const uint32_t targetIndex = targetAnchorDay - sourceDay;
+    if (targetIndex < targetUnits.size()) {
+      targetUnits[targetIndex] =
+          addDailyUnitsSaturated(targetUnits[targetIndex], readingSecondsToDailyUnits(seconds));
+    }
+  }
+}
+
+void rebaseDailyReadingHistory(uint32_t& anchorDay, DailyReadingUnits& dailyUnits, const uint32_t newAnchorDay) {
+  moveDailyHistoryAnchor(anchorDay, dailyUnits, newAnchorDay);
+}
+
+void rebaseDailyReadingSession(uint32_t& anchorDay, DailyReadingSessionSeconds& dailySeconds,
+                               const uint32_t newAnchorDay) {
+  moveDailyHistoryAnchor(anchorDay, dailySeconds, newAnchorDay);
+}
+
+uint32_t dailyReadingSecondsForDay(const uint32_t anchorDay, const DailyReadingUnits& dailyUnits,
+                                   const uint32_t dayIndex) {
+  if (!hasDailyReading(dailyUnits) || dayIndex > anchorDay) {
+    return 0;
+  }
+  const uint32_t delta = anchorDay - dayIndex;
+  return delta < dailyUnits.size() ? dailyUnitsToReadingSeconds(dailyUnits[delta]) : 0;
+}
+
+uint32_t dailySessionSecondsForDay(const uint32_t anchorDay, const DailyReadingSessionSeconds& dailySeconds,
+                                   const uint32_t dayIndex) {
+  if (!hasDailyReading(dailySeconds) || dayIndex > anchorDay) {
+    return 0;
+  }
+  const uint32_t delta = anchorDay - dayIndex;
+  return delta < dailySeconds.size() ? dailySeconds[delta] : 0;
 }
 
 uint16_t computeReadingHistoryLongestStreak(const uint32_t anchorDay,

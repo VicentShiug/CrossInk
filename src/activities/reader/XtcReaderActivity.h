@@ -24,11 +24,21 @@ class XtcReaderActivity final : public Activity {
   uint32_t currentPage = 0;
   int pagesUntilFullRefresh = 0;
   unsigned long pageShownAtMs = 0UL;
+  ReadingStatsDateTime pageShownLocalDateTime;
+  bool hasPageShownLocalDateTime = false;
   uint32_t sessionReadingSeconds = 0;
   BookReadingStats stats;
   GlobalReadingStats globalStats;
   ReadingStatsDateTime sessionStartLocalDateTime;
   bool hasSessionStartLocalDateTime = false;
+  uint32_t sessionDailyReadingAnchorDay = 0;
+  // Exact per-day seconds stay in this heap-owned reader object until the
+  // session is committed; the persisted 15-second format is converted once.
+  DailyReadingSessionSeconds sessionDailyReadingSeconds{};
+  ReadingStatsDateTime clockSyncPreviousLocalDateTime;
+  bool hasClockSyncPreviousLocalDateTime = false;
+  bool clockSyncPreviousDateWasTrusted = false;
+  unsigned long clockSyncSuspendedAtMs = 0;
   bool longPowerPageTurnHandled = false;
   bool frontButtonLongPressHandled = false;
   bool longPressBackHandled = false;
@@ -51,6 +61,7 @@ class XtcReaderActivity final : public Activity {
   bool flushQueuedProgress();
   void loadProgress();
   void pauseReadingStatsTimer(const char* source = "unknown");
+  void startReadingStatsTimer();
   void resumeReadingStatsTimer(const char* source = "unknown");
   bool currentPageReadingSecondsForStats(uint32_t& seconds, const char* source) const;
   bool forwardPageReadElapsed(uint32_t& seconds, const char* source) const;
@@ -82,6 +93,9 @@ class XtcReaderActivity final : public Activity {
   bool isReaderActivity() const override { return true; }
   bool canSnapshotForSleepOverlay() const override { return true; }
   bool handlesReaderPowerSettingsOverride() const override { return true; }
+  void suspendForClockSyncShortcut() override;
+  void onClockSynchronized(uint32_t localDayIndex, uint32_t localSecondOfDay) override;
+  void resumeAfterClockSyncShortcut(bool clockWasSynced) override;
   bool openReaderSettingsMenu() override {
     if (!xtc) {
       return false;

@@ -174,10 +174,13 @@ const char* wifiAuthName(const int authMode) {
 }  // namespace
 
 WifiSelectionActivity::WifiSelectionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
-                                             const bool autoConnect, const bool useReaderButtonHints)
+                                             const bool autoConnect, const bool useReaderButtonHints, const Mode mode,
+                                             const bool syncClockOnConnect)
     : Activity("WifiSelection", renderer, mappedInput),
       allowAutoConnect(autoConnect),
       useReaderButtonHints(useReaderButtonHints),
+      mode(mode),
+      syncClockOnConnect(syncClockOnConnect),
       uiTarget(makeUiTarget(renderer)),
       app(uiTarget, uiTarget.deviceContext()) {}
 
@@ -225,9 +228,17 @@ void WifiSelectionActivity::onEnter() {
   lastConnectionStatusLogTime = 0;
   lastLoggedWifiStatus = -1;
   manualNetworkListRequested = false;
+  savedNetworkScanFinished = false;
   autoAttemptedSsids.clear();
   const size_t savedCredentialCount = WIFI_STORE.getCredentialCount();
   autoAttemptedSsids.reserve(savedCredentialCount);
+  knownNetworkFlowStartTime = millis();
+
+  if (mode == Mode::KnownNetworksOnly && savedCredentialCount == 0) {
+    LOG_INF("WIFI", "Known-network connection requested without saved credentials");
+    onComplete(false);
+    return;
+  }
 
   // Cache MAC address for display
   cachedMacAddress = getDisplayMacAddress();
@@ -288,6 +299,7 @@ void WifiSelectionActivity::startWifiScan(const bool autoScan) {
   topIndex = 0;
   state = WifiSelectionState::SCANNING;
   networks.clear();
+  scanStartTime = millis();
   requestUpdate();
 
   // Set WiFi mode to station
@@ -306,7 +318,14 @@ void WifiSelectionActivity::processWifiScanResults() {
   const int16_t scanResult = WiFi.scanComplete();
 
   if (scanResult == WIFI_SCAN_RUNNING) {
-    // Scan still in progress
+    if (mode == Mode::KnownNetworksOnly && millis() - scanStartTime > WIFI_SCAN_TIMEOUT_MS) {
+      LOG_INF("WIFI", "Known-network scan timed out after %lums", millis() - scanStartTime);
+      WiFi.scanDelete();
+      savedNetworkScanFinished = true;
+      if (!tryNextUnattemptedSavedCredential()) {
+        onComplete(false);
+      }
+    }
     return;
   }
 
@@ -314,6 +333,14 @@ void WifiSelectionActivity::processWifiScanResults() {
     LOG_INF("WIFI", "WiFi scan failed");
     networks.clear();
     realNetworkCount = 0;
+    if (mode == Mode::KnownNetworksOnly) {
+      WiFi.scanDelete();
+      savedNetworkScanFinished = true;
+      if (!tryNextUnattemptedSavedCredential()) {
+        onComplete(false);
+      }
+      return;
+    }
     appendHiddenNetworkEntry();
     autoConnecting = false;
     manualNetworkListRequested = false;
@@ -327,7 +354,8 @@ void WifiSelectionActivity::processWifiScanResults() {
 
   // Scan complete, process results: deduplicate in-place, keeping strongest signal
   networks.clear();
-  networks.reserve(scanResult);
+  networks.reserve(mode == Mode::KnownNetworksOnly ? WIFI_STORE.getCredentialCount()
+                                                    : static_cast<size_t>(scanResult));
   int hiddenNetworks = 0;
   int duplicateNetworks = 0;
 
@@ -343,6 +371,11 @@ void WifiSelectionActivity::processWifiScanResults() {
       continue;
     }
 
+    const bool hasSavedPassword = WIFI_STORE.hasSavedCredential(ssid);
+    if (mode == Mode::KnownNetworksOnly && !hasSavedPassword) {
+      continue;
+    }
+
     auto it =
         std::find_if(networks.begin(), networks.end(), [&ssid](const WifiNetworkInfo& n) { return n.ssid == ssid; });
     if (it != networks.end()) {
@@ -353,7 +386,7 @@ void WifiSelectionActivity::processWifiScanResults() {
       network.ssid = ssid;
       network.rssi = rssi;
       network.isEncrypted = (authMode != WIFI_AUTH_OPEN);
-      network.hasSavedPassword = WIFI_STORE.hasSavedCredential(network.ssid);
+      network.hasSavedPassword = hasSavedPassword;
       networks.push_back(std::move(network));
     } else if (rssi > it->rssi) {
       it->rssi = rssi;
@@ -370,13 +403,23 @@ void WifiSelectionActivity::processWifiScanResults() {
   });
 
   realNetworkCount = networks.size();
-  appendHiddenNetworkEntry();
+  if (mode == Mode::Interactive) {
+    appendHiddenNetworkEntry();
+  }
 
   WiFi.scanDelete();
+  savedNetworkScanFinished = true;
   LOG_INF("WIFI", "WiFi scan usable networks=%zu hidden=%d duplicates=%d", realNetworkCount, hiddenNetworks,
           duplicateNetworks);
 
   if (autoConnecting && !manualNetworkListRequested && tryNextSavedNetworkFromScan()) {
+    return;
+  }
+
+  if (mode == Mode::KnownNetworksOnly) {
+    if (!tryNextUnattemptedSavedCredential()) {
+      onComplete(false);
+    }
     return;
   }
 
@@ -518,12 +561,29 @@ bool WifiSelectionActivity::tryNextSavedNetworkFromScan() {
   return false;
 }
 
+bool WifiSelectionActivity::tryNextUnattemptedSavedCredential() {
+  const size_t credentialCount = WIFI_STORE.getCredentialCount();
+  for (size_t index = 0; index < credentialCount; ++index) {
+    const auto cred = WIFI_STORE.getCredentialAt(index);
+    if (cred && tryAutoConnectCredential(*cred)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void WifiSelectionActivity::handleAutoConnectFailure() {
   LOG_DBG("WIFI", "Saved network failed: %s", selectedSSID.c_str());
   WiFi.disconnect();
 
   if (!networks.empty()) {
     if (tryNextSavedNetworkFromScan()) {
+      return;
+    }
+    if (mode == Mode::KnownNetworksOnly) {
+      if (!tryNextUnattemptedSavedCredential()) {
+        onComplete(false);
+      }
       return;
     }
     autoConnecting = false;
@@ -533,7 +593,13 @@ void WifiSelectionActivity::handleAutoConnectFailure() {
     return;
   }
 
-  startWifiScan(true);
+  if (mode == Mode::KnownNetworksOnly && savedNetworkScanFinished) {
+    if (!tryNextUnattemptedSavedCredential()) {
+      onComplete(false);
+    }
+  } else {
+    startWifiScan(true);
+  }
 }
 
 void WifiSelectionActivity::showNetworkListFromAutoConnect() {
@@ -642,7 +708,8 @@ void WifiSelectionActivity::checkConnectionStatus() {
 
     // Sync RTC from NTP on the first successful WiFi connection only. Users can force a re-sync from
     // Settings > System > Device > Sync Date/Time Now.
-    if (halClock.isAvailable() && (!SETTINGS.clockHasBeenSynced || !SETTINGS.clockDateHasBeenSynced)) {
+    if (syncClockOnConnect && halClock.isAvailable() &&
+        (!SETTINGS.clockHasBeenSynced || !SETTINGS.clockDateHasBeenSynced)) {
       if (halClock.syncFromNTP()) {
         SETTINGS.clockHasBeenSynced = 1;
         SETTINGS.clockDateHasBeenSynced = 1;
@@ -726,6 +793,18 @@ void WifiSelectionActivity::checkConnectionStatus() {
 }
 
 void WifiSelectionActivity::loop() {
+  if (mode == Mode::KnownNetworksOnly &&
+      millis() - knownNetworkFlowStartTime > KNOWN_NETWORK_FLOW_TIMEOUT_MS) {
+    LOG_INF("WIFI", "Known-network connection timed out after %lums", millis() - knownNetworkFlowStartTime);
+#ifndef SIMULATOR
+    sConnectionAttemptLoggingActive = false;
+#endif
+    WiFi.scanDelete();
+    WiFi.disconnect();
+    onComplete(false);
+    return;
+  }
+
   if (TouchHeaderBackButton::wasTapped(mappedInput, renderer)) {
     switch (state) {
       case WifiSelectionState::SCANNING:
@@ -786,7 +865,8 @@ void WifiSelectionActivity::loop() {
 
   // Check scan progress
   if (state == WifiSelectionState::SCANNING) {
-    if (autoConnecting && mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
+    if (mode == Mode::Interactive && autoConnecting &&
+        mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
       autoConnecting = false;
       manualNetworkListRequested = true;
       requestUpdate();
@@ -797,7 +877,7 @@ void WifiSelectionActivity::loop() {
 
   // Check connection progress
   if (state == WifiSelectionState::CONNECTING || state == WifiSelectionState::AUTO_CONNECTING) {
-    if (state == WifiSelectionState::AUTO_CONNECTING) {
+    if (mode == Mode::Interactive && state == WifiSelectionState::AUTO_CONNECTING) {
       if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
         showNetworkListFromAutoConnect();
         return;
@@ -1223,7 +1303,9 @@ void WifiSelectionActivity::renderConnecting(const Rect* screen, const ThemeMetr
     UITheme::drawCenteredText(renderer, *screen, UI_10_FONT_ID, top,
                               autoConnecting ? tr(STR_FINDING_SAVED_WIFI) : tr(STR_SCANNING));
     if (autoConnecting) {
-      const auto labels = mappedInput.mapLabels(tr(STR_CANCEL), tr(STR_SHOW_NETWORKS), "", "");
+      const auto labels = mode == Mode::Interactive
+                              ? mappedInput.mapLabels(tr(STR_CANCEL), tr(STR_SHOW_NETWORKS), "", "")
+                              : mappedInput.mapLabels(tr(STR_CANCEL), "", "", "");
       GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4, useReaderButtonHints);
     }
   } else {
@@ -1241,7 +1323,9 @@ void WifiSelectionActivity::renderConnecting(const Rect* screen, const ThemeMetr
       ssidY += height;
     }
     if (autoConnecting) {
-      const auto labels = mappedInput.mapLabels(tr(STR_CANCEL), tr(STR_SHOW_NETWORKS), "", "");
+      const auto labels = mode == Mode::Interactive
+                              ? mappedInput.mapLabels(tr(STR_CANCEL), tr(STR_SHOW_NETWORKS), "", "")
+                              : mappedInput.mapLabels(tr(STR_CANCEL), "", "", "");
       GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4, useReaderButtonHints);
     }
   }

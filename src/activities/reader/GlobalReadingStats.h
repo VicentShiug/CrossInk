@@ -16,9 +16,11 @@ struct GlobalReadingStats {
   uint32_t readingHistoryAnchorDay = 0;
   std::array<uint8_t, READING_HISTORY_BYTES> readingHistoryBits{};
   uint16_t longestReadingStreak = 0;
+  uint32_t dailyHistoryAnchorDay = 0;
+  DailyReadingUnits dailyReadingUnits{};
 
-  static constexpr uint8_t CURRENT_FILE_VERSION = 3;
-  static constexpr size_t CURRENT_FILE_SIZE = 159;
+  static constexpr uint8_t CURRENT_FILE_VERSION = 4;
+  static constexpr size_t CURRENT_FILE_SIZE = 225;
   static constexpr size_t MIN_SUPPORTED_FILE_SIZE = 13;
 
   // Loads stats from /.crosspoint/global_stats.bin. Returns default-constructed
@@ -44,7 +46,10 @@ struct GlobalReadingStats {
   // rotating or deleting any backup files.
   static bool resetLocal();
 
-  void recordReadingSpan(const ReadingStatsDateTime& localStart, uint32_t seconds);
+  void recordReadingSpan(const ReadingStatsDateTime& localStart, uint32_t seconds, bool includeDailyReading = true);
+  void mergeDailyReadingSession(uint32_t sessionAnchorDay, const DailyReadingSessionSeconds& sessionSeconds);
+  void rebaseDailyReadingToDate(const ReadingStatsDate& date);
+  uint32_t readingSecondsForDate(const ReadingStatsDate& date) const;
   uint16_t currentReadingStreak(const ReadingStatsDate* today) const;
   uint16_t displayLongestReadingStreak() const;
 };

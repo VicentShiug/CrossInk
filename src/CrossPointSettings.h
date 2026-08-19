@@ -232,6 +232,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     SHORT_PWRBTN_COUNT
   };
 
+  enum POWER_DOUBLE_CLICK_ACTION : uint8_t {
+    POWER_DOUBLE_CLICK_OFF = 0,
+    POWER_DOUBLE_CLICK_CLOCK_SYNC = 1,
+    POWER_DOUBLE_CLICK_FRONTLIGHT = 2,
+    POWER_DOUBLE_CLICK_ACTION_COUNT
+  };
+
   // Hide battery percentage
   enum HIDE_BATTERY_PERCENTAGE { HIDE_NEVER = 0, HIDE_READER = 1, HIDE_ALWAYS = 2, HIDE_BATTERY_PERCENTAGE_COUNT };
 
@@ -363,6 +370,9 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t disableReaderTouchscreen = 0;
   // Short power button action behaviour
   uint8_t shortPwrBtn = IGNORE;
+  // Optional action for two short Power presses. Disabled by default so the
+  // existing single-click behavior remains immediate unless explicitly enabled.
+  uint8_t powerDoubleClickAction = POWER_DOUBLE_CLICK_OFF;
   // Long power button action behaviour
   uint8_t longPwrBtn = SLEEP;
   // EPUB reading orientation settings

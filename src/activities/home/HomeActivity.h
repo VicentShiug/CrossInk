@@ -122,5 +122,7 @@ class HomeActivity final : public Activity {
   void loop() override;
   void render(RenderLock&&) override;
   bool isHomeActivity() const override { return true; }
+  void onClockSynchronized(uint32_t localDayIndex, uint32_t localSecondOfDay) override;
+  void resumeAfterClockSyncShortcut(bool clockWasSynced) override;
   std::string getCurrentBookPath() const override;
 };

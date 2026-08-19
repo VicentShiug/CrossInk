@@ -57,6 +57,12 @@ class HalClock {
     return getDate(year, month, day, hour, minute);
   }
 
+  // Reads the RTC directly, including seconds. Reading Stats uses this only in
+  // date-sensitive cold paths (page-interval boundaries and clock sync),
+  // keeping midnight boundaries exact without continuous polling.
+  bool getPreciseDateTime(uint16_t& year, uint8_t& month, uint8_t& day, uint8_t& hour, uint8_t& minute,
+                          uint8_t& second) const;
+
   // Format date into a caller-provided buffer using the requested display format.
   // utcOffsetQuarterHoursBiased matches formatTime so the date rolls over at local midnight.
   // Returns false if RTC is not available or the RTC date is invalid.

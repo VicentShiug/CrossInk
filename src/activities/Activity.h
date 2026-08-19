@@ -2,6 +2,7 @@
 #include <Logging.h>
 
 #include <cassert>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -64,6 +65,14 @@ class Activity {
   virtual bool canSnapshotForSleepOverlay() const { return false; }
   virtual bool handlesReaderPowerSettingsOverride() const { return false; }
   virtual bool openReaderSettingsMenu() { return false; }
+  // The clock shortcut is a global overlay, so readers cannot pause their
+  // page timers through their usual startActivityForResult() call sites.
+  virtual void suspendForClockSyncShortcut() {}
+  virtual void onClockSynchronized(uint32_t localDayIndex, uint32_t localSecondOfDay) {
+    (void)localDayIndex;
+    (void)localSecondOfDay;
+  }
+  virtual void resumeAfterClockSyncShortcut(bool clockWasSynced) { (void)clockWasSynced; }
   virtual std::string getCurrentBookPath() const { return {}; }
   virtual ScreenshotInfo getScreenshotInfo() const { return {}; }
 

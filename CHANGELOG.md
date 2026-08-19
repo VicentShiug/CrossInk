@@ -1,3 +1,10 @@
+## [Unreleased]
+
+### Added
+
+- Reading Stats now shows today's reading time and keeps a rolling 31-day daily history for future views.
+- The Power button can be configured to synchronize the RTC from NTP on double-click using saved Wi-Fi credentials; frontlight devices can optionally retain the light toggle on this gesture.
+
 ## [v1.5.0] - 2026-08-08
 
 ### Added

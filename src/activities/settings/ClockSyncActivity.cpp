@@ -4,6 +4,7 @@
 #include <HalClock.h>
 #include <I18n.h>
 #include <Logging.h>
+#include <Memory.h>
 #include <WiFi.h>
 
 #include <cstdio>
@@ -11,18 +12,35 @@
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
 #include "SdCardFontSystem.h"
+#include "WifiCredentialStore.h"
 #include "activities/network/WifiSelectionActivity.h"
+#include "activities/reader/GlobalReadingStats.h"
 #include "components/TouchHeaderBackButton.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
 void ClockSyncActivity::onEnter() {
   Activity::onEnter();
+  mappedInput.setReaderTouchscreenOverride(true);
   sdFontSystem.releaseLoadedFont(renderer);
   syncedTime[0] = '\0';
   state = SYNCING;
 
+  if (!halClock.isAvailable()) {
+    LOG_ERR("CLK", "Clock sync requested on a device without an RTC clock");
+    state = FAILED;
+    requestUpdate();
+    return;
+  }
+
   if (WiFi.status() == WL_CONNECTED) {
+    requestUpdate();
+    return;
+  }
+
+  if (mode == Mode::KnownNetworksShortcut && WIFI_STORE.getCredentialCount() == 0) {
+    LOG_INF("CLK", "Clock sync shortcut requested without saved WiFi credentials");
+    state = NO_WIFI;
     requestUpdate();
     return;
   }
@@ -32,25 +50,55 @@ void ClockSyncActivity::onEnter() {
 }
 
 void ClockSyncActivity::onExit() {
+  mappedInput.setReaderTouchscreenOverride(false);
   Activity::onExit();
 
+  tearDownOwnedWifi();
+}
+
+void ClockSyncActivity::tearDownOwnedWifi() {
   if (shouldTearDownWifiOnExit && WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(false);
     delay(30);
     WiFi.mode(WIFI_OFF);
   }
+  shouldTearDownWifiOnExit = false;
+}
+
+void ClockSyncActivity::finishWithResult() {
+  ActivityResult result;
+  result.isCancelled = state != SUCCESS;
+  setResult(std::move(result));
+  finish();
 }
 
 void ClockSyncActivity::launchWifiSelection() {
   LOG_INF("CLK", "Manual sync requested without WiFi, launching WiFi selection");
-  startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput),
+  const auto wifiMode = mode == Mode::KnownNetworksShortcut ? WifiSelectionActivity::Mode::KnownNetworksOnly
+                                                             : WifiSelectionActivity::Mode::Interactive;
+  auto wifiSelection = makeUniqueNoThrow<WifiSelectionActivity>(renderer, mappedInput, true, useReaderButtonHints,
+                                                                 wifiMode, false);
+  if (!wifiSelection) {
+    LOG_ERR("CLK", "OOM: WiFi selection for clock sync");
+    state = FAILED;
+    tearDownOwnedWifi();
+    requestUpdate();
+    return;
+  }
+  startActivityForResult(std::move(wifiSelection),
                          [this](const ActivityResult& result) { onWifiSelectionComplete(!result.isCancelled); });
 }
 
 void ClockSyncActivity::onWifiSelectionComplete(const bool connected) {
   if (!connected) {
     LOG_INF("CLK", "WiFi selection cancelled before manual clock sync");
-    finish();
+    if (mode == Mode::KnownNetworksShortcut) {
+      state = NO_WIFI;
+      tearDownOwnedWifi();
+      requestUpdate();
+    } else {
+      finish();
+    }
     return;
   }
 
@@ -62,6 +110,7 @@ void ClockSyncActivity::runSync() {
   if (WiFi.status() != WL_CONNECTED) {
     LOG_INF("CLK", "Manual sync requested but WiFi is not connected after selection");
     state = NO_WIFI;
+    tearDownOwnedWifi();
     requestUpdate();
     return;
   }
@@ -69,6 +118,7 @@ void ClockSyncActivity::runSync() {
   const bool ok = halClock.syncFromNTP();
   if (!ok) {
     state = FAILED;
+    tearDownOwnedWifi();
     requestUpdate();
     return;
   }
@@ -78,12 +128,30 @@ void ClockSyncActivity::runSync() {
   SETTINGS.clockDateHasBeenSynced = 1;
   SETTINGS.saveToFile();
 
+  ReadingStatsDateTime syncedLocalDateTime;
+  if (getCurrentPreciseLocalReadingStatsDateTime(syncedLocalDateTime)) {
+    activityManager.notifyClockSynchronized(
+        readingStatsDayIndex(syncedLocalDateTime.date),
+        static_cast<uint32_t>(syncedLocalDateTime.hour) * 3600u +
+            static_cast<uint32_t>(syncedLocalDateTime.minute) * 60u + syncedLocalDateTime.second);
+    GlobalReadingStats stats = GlobalReadingStats::load();
+    stats.rebaseDailyReadingToDate(syncedLocalDateTime.date);
+    stats.save();
+  } else {
+    LOG_ERR("CLK", "NTP sync succeeded but the synchronized local date/time could not be read");
+  }
+
   // Read the freshly synced time back for the user-facing confirmation.
   char buf[9];
   if (halClock.formatTime(buf, sizeof(buf), SETTINGS.clockUtcOffsetQ, SETTINGS.clockFormat == 1)) {
     snprintf(syncedTime, sizeof(syncedTime), "%s", buf);
   }
   state = SUCCESS;
+  tearDownOwnedWifi();
+  if (mode == Mode::KnownNetworksShortcut) {
+    finishWithResult();
+    return;
+  }
   requestUpdate();
 }
 
@@ -97,14 +165,20 @@ void ClockSyncActivity::loop() {
   }
 
   if (TouchHeaderBackButton::wasTapped(mappedInput, renderer)) {
-    finish();
+    finishWithResult();
     return;
   }
 
   int x = 0;
   int y = 0;
-  if (mappedInput.wasPressed(MappedInputManager::Button::Back) || mappedInput.wasScreenTapped(x, y)) {
-    finish();
+  // Finish on release so a held Back button cannot trigger the reader's
+  // configured long-press action after this overlay is popped.
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    finishWithResult();
+    return;
+  }
+  if (mappedInput.wasScreenTapped(x, y)) {
+    finishWithResult();
   }
 }
 
@@ -151,7 +225,7 @@ void ClockSyncActivity::render(RenderLock&&) {
 
   if (state != SYNCING) {
     const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");
-    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4, useReaderButtonHints);
   }
 
   renderer.displayBuffer(screenTransitionRefresh.modeFor(static_cast<uint8_t>(state)));

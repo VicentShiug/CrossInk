@@ -9,6 +9,8 @@
 #include <limits>
 #include <string>
 
+#include "CrossPointSettings.h"
+
 namespace {
 enum class StatsLoadResult : uint8_t { Ok, Invalid, NewerFormat };
 
@@ -42,11 +44,18 @@ struct StatsLoadOutcome {
 //   [61-64]   readingHistoryAnchorDay   uint32_t LE
 //   [65-156]  readingHistoryBits[92]    uint8_t
 //   [157-158] longestReadingStreak      uint16_t LE
+//
+// Binary layout v4 (225 bytes):
+//   [0-158]   v3 fields
+//   [159-162] dailyHistoryAnchorDay      uint32_t LE
+//   [163-224] dailyReadingUnits[31]      uint16_t LE each (15-second units)
 static constexpr uint8_t GLOBAL_STATS_VERSION = GlobalReadingStats::CURRENT_FILE_VERSION;
 static constexpr uint8_t GLOBAL_STATS_VERSION_V1 = 1;
 static constexpr int GLOBAL_STATS_FILE_SIZE_V1 = 13;
 static constexpr uint8_t GLOBAL_STATS_VERSION_V2 = 2;
 static constexpr int GLOBAL_STATS_FILE_SIZE_V2 = 17;
+static constexpr uint8_t GLOBAL_STATS_VERSION_V3 = 3;
+static constexpr int GLOBAL_STATS_FILE_SIZE_V3 = 159;
 static constexpr int GLOBAL_STATS_FILE_SIZE = static_cast<int>(GlobalReadingStats::CURRENT_FILE_SIZE);
 static constexpr char GLOBAL_STATS_PATH[] = "/.crosspoint/global_stats.bin";
 static constexpr char GLOBAL_STATS_BAK_PATH[] = "/.crosspoint/global_stats.bin.bak";
@@ -68,6 +77,20 @@ uint16_t readLe16(const uint8_t* data, const int offset) {
   return static_cast<uint16_t>(data[offset]) | (static_cast<uint16_t>(data[offset + 1]) << 8);
 }
 
+void loadV3Fields(const uint8_t* data, GlobalReadingStats& out) {
+  loadCommonFields(data, out);
+  out.completedBooks = readLe32(data, 13);
+  for (size_t i = 0; i < out.timeOfDaySeconds.size(); ++i) {
+    out.timeOfDaySeconds[i] = readLe32(data, 17 + static_cast<int>(i) * 4);
+  }
+  for (size_t i = 0; i < out.dayOfWeekSeconds.size(); ++i) {
+    out.dayOfWeekSeconds[i] = readLe32(data, 33 + static_cast<int>(i) * 4);
+  }
+  out.readingHistoryAnchorDay = readLe32(data, 61);
+  memcpy(out.readingHistoryBits.data(), data + 65, out.readingHistoryBits.size());
+  out.longestReadingStreak = readLe16(data, 157);
+}
+
 uint32_t addSaturated(const uint32_t a, const uint32_t b) {
   const uint32_t max = std::numeric_limits<uint32_t>::max();
   return max - a < b ? max : a + b;
@@ -86,6 +109,8 @@ void addStats(GlobalReadingStats& target, const GlobalReadingStats& source) {
   }
   mergeReadingHistory(target.readingHistoryAnchorDay, target.readingHistoryBits, source.readingHistoryAnchorDay,
                       source.readingHistoryBits);
+  mergeDailyReadingHistory(target.dailyHistoryAnchorDay, target.dailyReadingUnits, source.dailyHistoryAnchorDay,
+                           source.dailyReadingUnits);
   target.longestReadingStreak = std::max(target.longestReadingStreak, source.longestReadingStreak);
 }
 
@@ -130,6 +155,16 @@ void serializeStats(const GlobalReadingStats& stats, uint8_t* data) {
   memcpy(data + 65, stats.readingHistoryBits.data(), stats.readingHistoryBits.size());
   data[157] = stats.longestReadingStreak & 0xFF;
   data[158] = (stats.longestReadingStreak >> 8) & 0xFF;
+  data[159] = stats.dailyHistoryAnchorDay & 0xFF;
+  data[160] = (stats.dailyHistoryAnchorDay >> 8) & 0xFF;
+  data[161] = (stats.dailyHistoryAnchorDay >> 16) & 0xFF;
+  data[162] = (stats.dailyHistoryAnchorDay >> 24) & 0xFF;
+  for (size_t i = 0; i < stats.dailyReadingUnits.size(); ++i) {
+    const uint16_t value = stats.dailyReadingUnits[i];
+    const int offset = 163 + static_cast<int>(i) * 2;
+    data[offset] = value & 0xFF;
+    data[offset + 1] = (value >> 8) & 0xFF;
+  }
 }
 
 StatsLoadOutcome loadFromOpenFile(FsFile& f, GlobalReadingStats& out) {
@@ -161,18 +196,18 @@ StatsLoadOutcome loadFromOpenFile(FsFile& f, GlobalReadingStats& out) {
     return outcome;
   }
 
+  if (n == GLOBAL_STATS_FILE_SIZE_V3 && data[0] == GLOBAL_STATS_VERSION_V3) {
+    loadV3Fields(data, out);
+    outcome.result = StatsLoadResult::Ok;
+    return outcome;
+  }
+
   if (n != GLOBAL_STATS_FILE_SIZE || data[0] != GLOBAL_STATS_VERSION) return outcome;
-  loadCommonFields(data, out);
-  out.completedBooks = readLe32(data, 13);
-  for (size_t i = 0; i < out.timeOfDaySeconds.size(); ++i) {
-    out.timeOfDaySeconds[i] = readLe32(data, 17 + static_cast<int>(i) * 4);
+  loadV3Fields(data, out);
+  out.dailyHistoryAnchorDay = readLe32(data, 159);
+  for (size_t i = 0; i < out.dailyReadingUnits.size(); ++i) {
+    out.dailyReadingUnits[i] = readLe16(data, 163 + static_cast<int>(i) * 2);
   }
-  for (size_t i = 0; i < out.dayOfWeekSeconds.size(); ++i) {
-    out.dayOfWeekSeconds[i] = readLe32(data, 33 + static_cast<int>(i) * 4);
-  }
-  out.readingHistoryAnchorDay = readLe32(data, 61);
-  memcpy(out.readingHistoryBits.data(), data + 65, out.readingHistoryBits.size());
-  out.longestReadingStreak = readLe16(data, 157);
   outcome.result = StatsLoadResult::Ok;
   return outcome;
 }
@@ -316,6 +351,12 @@ bool GlobalReadingStats::hasSyncedStats() {
 
 GlobalReadingStats GlobalReadingStats::loadAggregated(const GlobalReadingStats& localStats) {
   GlobalReadingStats stats = localStats;
+  ReadingStatsDateTime today;
+  const bool hasTrustedToday =
+      SETTINGS.clockDateHasBeenSynced && getCurrentLocalReadingStatsDateTime(today);
+  if (hasTrustedToday) {
+    stats.rebaseDailyReadingToDate(today.date);
+  }
   FsFile dir = Storage.open(SYNCED_STATS_DIR);
   if (!dir) return stats;
 
@@ -338,6 +379,9 @@ GlobalReadingStats GlobalReadingStats::loadAggregated(const GlobalReadingStats& 
       GlobalReadingStats syncedStats;
       const StatsLoadOutcome outcome = loadFromOpenFile(file, syncedStats);
       if (outcome.result == StatsLoadResult::Ok) {
+        if (hasTrustedToday) {
+          syncedStats.rebaseDailyReadingToDate(today.date);
+        }
         addStats(stats, syncedStats);
         loadedCount++;
       } else if (outcome.result == StatsLoadResult::NewerFormat) {
@@ -371,14 +415,35 @@ void GlobalReadingStats::save() const {
 
 bool GlobalReadingStats::resetLocal() { return saveToFile(GlobalReadingStats{}, GLOBAL_STATS_PATH, nullptr); }
 
-void GlobalReadingStats::recordReadingSpan(const ReadingStatsDateTime& localStart, const uint32_t seconds) {
+void GlobalReadingStats::recordReadingSpan(const ReadingStatsDateTime& localStart, const uint32_t seconds,
+                                           const bool includeDailyReading) {
   recordReadingSpanIntoBuckets(timeOfDaySeconds, dayOfWeekSeconds, localStart, seconds);
   recordReadingSpanIntoHistory(readingHistoryAnchorDay, readingHistoryBits, localStart, seconds);
+  if (includeDailyReading) {
+    recordReadingSpanIntoDailyHistory(dailyHistoryAnchorDay, dailyReadingUnits, localStart, seconds);
+  }
 
   const uint16_t historyLongest = computeReadingHistoryLongestStreak(readingHistoryAnchorDay, readingHistoryBits);
   if (historyLongest > longestReadingStreak) {
     longestReadingStreak = historyLongest;
   }
+}
+
+void GlobalReadingStats::mergeDailyReadingSession(const uint32_t sessionAnchorDay,
+                                                  const DailyReadingSessionSeconds& sessionSeconds) {
+  ::mergeDailyReadingSession(dailyHistoryAnchorDay, dailyReadingUnits, sessionAnchorDay, sessionSeconds);
+}
+
+void GlobalReadingStats::rebaseDailyReadingToDate(const ReadingStatsDate& date) {
+  if (date.isValid()) {
+    rebaseDailyReadingHistory(dailyHistoryAnchorDay, dailyReadingUnits, readingStatsDayIndex(date));
+  }
+}
+
+uint32_t GlobalReadingStats::readingSecondsForDate(const ReadingStatsDate& date) const {
+  return date.isValid()
+             ? dailyReadingSecondsForDay(dailyHistoryAnchorDay, dailyReadingUnits, readingStatsDayIndex(date))
+             : 0;
 }
 
 uint16_t GlobalReadingStats::currentReadingStreak(const ReadingStatsDate* today) const {
