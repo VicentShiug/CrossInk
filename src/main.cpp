@@ -618,7 +618,6 @@ bool handleConfiguredPowerDoubleClick() {
   const auto action = static_cast<CrossPointSettings::POWER_DOUBLE_CLICK_ACTION>(SETTINGS.powerDoubleClickAction);
   const bool actionEnabled = action > CrossPointSettings::POWER_DOUBLE_CLICK_OFF &&
                              action < CrossPointSettings::POWER_DOUBLE_CLICK_ACTION_COUNT &&
-                             (action != CrossPointSettings::POWER_DOUBLE_CLICK_CLOCK_SYNC || halClock.isAvailable()) &&
                              (action != CrossPointSettings::POWER_DOUBLE_CLICK_FRONTLIGHT || Frontlight.present());
   if (!actionEnabled || !activityManager.currentActivitySupportsPowerDoubleClick()) {
     cancelPendingPowerDoubleClick();

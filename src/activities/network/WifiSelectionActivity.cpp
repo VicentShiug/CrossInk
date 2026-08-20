@@ -708,9 +708,14 @@ void WifiSelectionActivity::checkConnectionStatus() {
 
     // Sync RTC from NTP on the first successful WiFi connection only. Users can force a re-sync from
     // Settings > System > Device > Sync Date/Time Now.
-    if (syncClockOnConnect && halClock.isAvailable() &&
-        (!SETTINGS.clockHasBeenSynced || !SETTINGS.clockDateHasBeenSynced)) {
-      if (halClock.syncFromNTP()) {
+    if (syncClockOnConnect && (!SETTINGS.clockHasBeenSynced || !SETTINGS.clockDateHasBeenSynced)) {
+      bool synced = false;
+      if (halClock.hasHardwareRtc()) {
+        synced = halClock.syncFromNTP();
+      } else {
+        synced = halClock.syncOnlySystemTimeFromNTP();
+      }
+      if (synced) {
         SETTINGS.clockHasBeenSynced = 1;
         SETTINGS.clockDateHasBeenSynced = 1;
         SETTINGS.saveToFile();

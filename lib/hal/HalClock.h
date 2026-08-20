@@ -8,6 +8,7 @@ extern HalClock halClock;  // Singleton
 
 class HalClock {
   bool _available = false;
+  bool _systemTimeSynced = false;
   mutable Rtc _sdkRtc;
   mutable uint8_t _cachedHour = 0;
   mutable uint8_t _cachedMinute = 0;
@@ -37,8 +38,21 @@ class HalClock {
   // Call after BoardConfig has selected the active device.
   void begin();
 
-  // True if an RTC is present on this device
-  bool isAvailable() const { return _available; }
+  // True if a trusted time source is present: either a hardware RTC chip or an
+  // NTP-synchronized system clock. UI, reading stats, and settings call sites
+  // use this to decide whether to show the clock and record daily stats.
+  bool isAvailable() const { return _available || _systemTimeSynced; }
+
+  // True only if the device has a physical RTC chip. Used by syncFromNTP()
+  // which needs to write to the RTC hardware, and by callers that need to
+  // distinguish between a persistent clock and a volatile NTP-only clock.
+  bool hasHardwareRtc() const { return _available; }
+
+  // Mark the ESP32 system clock as trusted after a successful NTP sync on
+  // devices without a hardware RTC. After this call, isAvailable() returns
+  // true and getTime/getDate/getPreciseDateTime read from time() instead.
+  // The flag is volatile (lost on deep sleep / reset).
+  void markSystemTimeSynced();
 
   // Get current hour (0-23) and minute (0-59).
   // Returns false if RTC is not available.
@@ -69,18 +83,30 @@ class HalClock {
   bool formatDate(char* buf, size_t bufSize, uint8_t utcOffsetQuarterHoursBiased = 48,
                   DateFormat dateFormat = MONTH_DAY_YEAR_LONG, char numericSeparator = '/') const;
 
-  // Sync the RTC from an NTP server. Requires WiFi to be connected.
-  // Blocks for up to ~5s while waiting for SNTP response.
+  // Sync the RTC from an NTP server. Requires WiFi to be connected and a
+  // hardware RTC chip. Blocks for up to ~5s while waiting for SNTP response.
   // Returns true if the RTC was successfully updated.
   //
   // Debouncing (skip if already synced once) is enforced by the caller, not here,
   // so the HAL stays free of any app-layer settings dependency.
   bool syncFromNTP();
 
-  // Sync the ESP32 system clock without requiring an external RTC.
+  // Sync the ESP32 system clock without requiring a hardware RTC chip.
+  // On success, also calls markSystemTimeSynced() so isAvailable() returns
+  // true and subsequent getTime/getDate calls use the system clock.
+  bool syncOnlySystemTimeFromNTP();
+
+  // Sync the ESP32 system clock (internal, used by both syncFromNTP and
+  // syncOnlySystemTimeFromNTP).
   bool syncSystemTimeFromNTP();
 
  private:
+  // Reads date/time from the system clock (time() POSIX). Used as fallback
+  // when the system clock has been NTP-synced but no hardware RTC is present.
+  bool getSystemDateTime(uint16_t& year, uint8_t& month, uint8_t& day, uint8_t& hour, uint8_t& minute) const;
+  bool getSystemPreciseDateTime(uint16_t& year, uint8_t& month, uint8_t& day, uint8_t& hour, uint8_t& minute,
+                                uint8_t& second) const;
+
   bool getDate(uint16_t& year, uint8_t& month, uint8_t& day, uint8_t& hour, uint8_t& minute) const;
   bool writeDateTimeToRTC(uint16_t year, uint8_t month, uint8_t day, uint8_t weekday, uint8_t hour, uint8_t minute,
                           uint8_t second);

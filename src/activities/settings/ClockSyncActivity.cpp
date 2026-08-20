@@ -26,11 +26,10 @@ void ClockSyncActivity::onEnter() {
   syncedTime[0] = '\0';
   state = SYNCING;
 
-  if (!halClock.isAvailable()) {
-    LOG_ERR("CLK", "Clock sync requested on a device without an RTC clock");
-    state = FAILED;
-    requestUpdate();
-    return;
+  if (!halClock.isAvailable() && !halClock.hasHardwareRtc()) {
+    // If we get here, it means we have no hardware RTC, but we DO have WiFi,
+    // so we can still sync the ESP32 system clock via NTP.
+    // So we don't abort.
   }
 
   if (WiFi.status() == WL_CONNECTED) {
@@ -115,7 +114,7 @@ void ClockSyncActivity::runSync() {
     return;
   }
 
-  const bool ok = halClock.syncFromNTP();
+  const bool ok = halClock.hasHardwareRtc() ? halClock.syncFromNTP() : halClock.syncOnlySystemTimeFromNTP();
   if (!ok) {
     state = FAILED;
     tearDownOwnedWifi();

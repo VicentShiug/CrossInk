@@ -1087,10 +1087,10 @@ inline std::vector<SettingInfo> buildControlsPowerSettingsList(const std::vector
   addSettingByName(settings, allSettings, StrId::STR_SHORT_PWR_BTN);
   std::vector<StrId> doubleClickLabels{StrId::STR_OFF};
   std::vector<uint8_t> doubleClickValues{CrossPointSettings::POWER_DOUBLE_CLICK_OFF};
-  if (halClock.isAvailable()) {
-    doubleClickLabels.push_back(StrId::STR_CLOCK_SYNC);
-    doubleClickValues.push_back(CrossPointSettings::POWER_DOUBLE_CLICK_CLOCK_SYNC);
-  }
+
+  doubleClickLabels.push_back(StrId::STR_CLOCK_SYNC);
+  doubleClickValues.push_back(CrossPointSettings::POWER_DOUBLE_CLICK_CLOCK_SYNC);
+
 #if FREEINK_CAP_FRONTLIGHT
   doubleClickLabels.push_back(StrId::STR_FRONTLIGHT);
   doubleClickValues.push_back(CrossPointSettings::POWER_DOUBLE_CLICK_FRONTLIGHT);
@@ -1201,13 +1201,17 @@ inline std::vector<SettingInfo> buildSystemDeviceSettingsList(const std::vector<
   addSettingByName(settings, allSettings, StrId::STR_DEVICE_NAME);
   addSettingByName(settings, allSettings, StrId::STR_TIME_TO_SLEEP);
   settings.push_back(SettingInfo::Action(StrId::STR_LANGUAGE, SettingAction::Language));
+
+  // Time/Date formatting settings only apply if a trusted clock exists.
   if (halClock.isAvailable()) {
     addSettingByName(settings, allSettings, StrId::STR_CLOCK_FORMAT);
     addSettingByName(settings, allSettings, StrId::STR_CLOCK_UTC_OFFSET);
     addSettingByName(settings, allSettings, StrId::STR_DATE_FORMAT);
     addSettingByName(settings, allSettings, StrId::STR_DATE_SEPARATOR);
-    settings.push_back(SettingInfo::Action(StrId::STR_CLOCK_SYNC_NOW, SettingAction::ClockSync));
   }
+  // Clock Sync action is always available, since we can sync via NTP and use time() as fallback.
+  settings.push_back(SettingInfo::Action(StrId::STR_CLOCK_SYNC_NOW, SettingAction::ClockSync));
+
   return settings;
 }
 
